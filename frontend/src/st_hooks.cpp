@@ -175,8 +175,9 @@ void set_wide_extra(int extra) {
 // The train's gamepad controls (st_train.hpp), from the OAM flush's hook (st_text.cpp) and G3_LoadMtx44's: at least
 // once a frame. Europe revision 0 only (the object's state addresses are that release's).
 namespace {
-// Its first word is a pointer to the lever's state (0x02138F9C at slow speed, 0x02138F8C in neutral: one per notch).
-constexpr uint32_t kTrainControlsState = 0x02138F60, kTrainControlsStateEnd = 0x02138FC0;
+// Its first word is a pointer to the lever's state (0x02138F9C at slow speed, 0x02138F8C in neutral, 0x02138FAC then
+// 0x02138F5C as the train comes to a stop: one per state, in a table).
+constexpr uint32_t kTrainControlsState = 0x02138F00, kTrainControlsStateEnd = 0x02139000;
 constexpr uint32_t kHeapUsed = 0x5544;  // NitroSDK's expanded heap: a used block's header ('UD'), 0x10 before it
 constexpr uint32_t kNotch = 0x1FC;      // the gear lever: 3 full speed, 2 slow, 1 neutral, 0 reverse
 std::array<uint32_t, 8> g_trains{};     // the train controls objects (live, and dead copies), while on the train

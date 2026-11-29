@@ -3,7 +3,7 @@
 // whistle cord, and the right stick turns the view.
 //
 // The lever is the touch screen's train controls object (found in the heap by its first word, a pointer to the
-// lever's state, 0x02138F60..0x02138FBF; the notch at + 0x1FC: 3 full speed, 2 slow, 1 neutral, 0 reverse), and
+// lever's state, 0x02138F00..0x02138FFF; the notch at + 0x1FC: 3 full speed, 2 slow, 1 neutral, 0 reverse), and
 // writing the notch is all the game needs: the lever is drawn there, its state follows and the train goes. The
 // whistle and the view have no such state: the game reads them from the stylus (the cord pulled down; a touch on the
 // picture turns Link and the camera towards it), so they are touches here (main.cpp, train_touch).
