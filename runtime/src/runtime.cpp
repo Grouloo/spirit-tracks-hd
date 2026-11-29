@@ -489,6 +489,42 @@ void RuntimeImpl::poll() {
     if (irq_pending()) take_irq();
 }
 
+// A VBlank that wakes the halted ARM9: on the DS, waking up and entering the IRQ handler takes long enough that the
+// ARM7 has handled the same VBlank first, and NitroSDK's VBlank count (0x027FFC3C, which the ARM7 writes) is already
+// the new one when the ARM9's threads read it. The recompiled handler costs only a few hundred cycles, so without this
+// the ARM9 would read the old count; a game that paces its frames on it then waits a VBlank more (Spirit Tracks: 20
+// fps instead of 30). So the ARM9 sleeps two scanlines longer, and the ARM7 runs meanwhile (one scanline is not always
+// enough: 29-30 fps on the train; two give a steady 30). The ARM9 was halted anyway, so the game loses no time.
+void RuntimeImpl::vblank_wake_lead() {
+    constexpr u64 kLead = 2 * 2130;  // system cycles (33 MHz): two scanlines
+    melonDS::NDS& n = *nds;
+    RecompNDS& r = *nds;
+    const int64_t until = cpu.cycles + int64_t(kLead << n.ARM9ClockShift);
+    while (cpu.cycles < until) {
+        const int64_t step = std::min<int64_t>(until, int64_t(n.ARM9Target));
+        halted_cycles_ += u64(step - cpu.cycles);
+        cpu.cycles = step;
+        if (u64(step) >= n.ARM9Target) {
+            advance();  // (the events up to here, the ARM7 with them)
+            continue;
+        }
+        // Short of the next event: only the ARM7 (and its timers) has anything to do until then.
+        n.ARM9Timestamp = u64(step);
+        const u64 target = u64(step) >> n.ARM9ClockShift;
+        n.CurCPU = 1;
+        while (n.ARM7Timestamp < target) {
+            n.ARM7Target = target;
+            if (n.CPUStop & melonDS::CPUStop_DMA7) {
+                for (int i = 4; i < 8; i++) r.dma(i).Run();
+            } else {
+                n.ARM7.Execute<CPUExecuteMode::Interpreter>();
+            }
+            n.RunTimers(1);
+        }
+        n.CurCPU = 0;
+    }
+}
+
 void RuntimeImpl::halt(bool from_os_halt) {
     // CP15 wait-for-interrupt: sleep until an enabled IRQ is raised (IME is not required to wake up).
     melonDS::NDS& n = *nds;
@@ -498,6 +534,7 @@ void RuntimeImpl::halt(bool from_os_halt) {
         halted_cycles_ += u64(cpu.cycles - before);
         advance();
     }
+    if (n.IE[0] & n.IF[0] & 1) vblank_wake_lead();
     cpu.next_event = 0;
     // The IRQ that woke the CPU, taken here (as the hardware does, right after the wait) rather than at the next
     // poll: the thread it interrupts is then at a known guest PC, OS_Halt's return, which lets a save state be taken

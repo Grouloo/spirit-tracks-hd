@@ -2,6 +2,7 @@
 #include "st_hooks.hpp"
 #include "st_text.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include "ntr/nitro.h"
 #include "ntr/recomp.h"
 #include "st_stick.hpp"
+#include "st_train.hpp"
 
 namespace {
 // BKIE (USA). The decomp (zeldaret/st) leaves the NitroSDK ones unnamed (OS_func_00nn); each was matched to Phantom
@@ -45,7 +47,9 @@ extern "C" void st_perspective_aspect(NtrCpu*) {}
 // with the aspect chosen now instead, and its scene marked wide; the game's own copy is left at, or put back to, 4:3
 // (a save state from before kept a widened one). Spirit Tracks loads its camera's projection this way every frame and
 // builds it only when the field of view changes, so a widescreen change shows at once.
+void st_train_tick(NtrCpu* c);  // (below)
 extern "C" int st_load_mtx44(NtrCpu* c) {
+    st_train_tick(c);  // (once a frame, also on the train)
     const uint32_t m = c->r[0];
     if (ntr_rd32(c, m + 0x3C) != 0) return 0;                                // _33: not a perspective projection
     if (int32_t(ntr_rd32(c, m + 0x2C)) >= 0) return 0;                       // _23
@@ -166,3 +170,48 @@ void set_wide_extra(int extra) {
 }
 
 }  // namespace st
+
+// The train's gamepad controls (st_train.hpp), from the OAM flush's hook (st_text.cpp) and G3_LoadMtx44's: at least
+// once a frame. Europe revision 0 only (the object's state addresses are that release's).
+namespace {
+// Its first word is a pointer to the lever's state (0x02138F9C at slow speed, 0x02138F8C in neutral: one per notch).
+constexpr uint32_t kTrainControlsState = 0x02138F60, kTrainControlsStateEnd = 0x02138FC0;
+constexpr uint32_t kHeapUsed = 0x5544;  // NitroSDK's expanded heap: a used block's header ('UD'), 0x10 before it
+constexpr uint32_t kNotch = 0x1FC;      // the gear lever: 3 full speed, 2 slow, 1 neutral, 0 reverse
+uint32_t g_train = 0;                   // the train controls object, while it is there
+int g_train_scan = 0;
+uint32_t g_train_vblank = 0;
+
+bool is_train_controls(NtrCpu* c, uint32_t obj) {
+    const uint32_t state = ntr_rd32(c, obj);
+    return state >= kTrainControlsState && state < kTrainControlsStateEnd && ntr_rd32(c, obj - 0x10) == kHeapUsed &&
+           ntr_rd32(c, obj + kNotch) <= 3;
+}
+}  // namespace
+
+void st_train_tick(NtrCpu* c) {
+    if (A != &kEur) return;
+    if (g_train && !is_train_controls(c, g_train)) g_train = 0;
+    if (!g_train) {
+        st::train::active = false;
+        if (++g_train_scan < 60) return;  // (a look through the heap about once a second, off the train)
+        g_train_scan = 0;
+        for (uint32_t a = 0x020C0010; a < 0x023E0000 && !g_train; a += 4)
+            if (ntr_rd32(c, a) - kTrainControlsState < kTrainControlsStateEnd - kTrainControlsState && is_train_controls(c, a))
+                g_train = a;
+        if (!g_train) return;
+    }
+    st::train::active = true;
+    // Once per game frame (the projection may be loaded more than once in one): the buttons pressed in it.
+    const uint32_t vblank = ntr_rd32(c, 0x027FFC3C);
+    if (vblank == g_train_vblank) return;
+    g_train_vblank = vblank;
+    const uint32_t in = ntr_rd32(c, A->input_ptr);
+    if (in - 0x02000000u >= 0x400000u) return;
+    const uint32_t pressed = ntr_rd16(c, in + 0x122);
+    constexpr uint32_t kA = 0x001, kB = 0x002, kX = 0x400;
+    const int notch = int(ntr_rd32(c, g_train + kNotch));
+    const int want = std::clamp(notch + ((pressed & kA) ? 1 : 0) - ((pressed & kX) ? 1 : 0), 0, 3);
+    if (want != notch) ntr_wr32(c, g_train + kNotch, uint32_t(want));
+    if (pressed & kB) st::train::whistle = true;
+}

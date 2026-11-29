@@ -455,7 +455,10 @@ extern "C" void st_text_obj_draw(NtrCpu* c) {
 // Main 0x02009B18 (before): func_02009b18(oam_mgr), Phantom Hourglass's NNS_G2dApplyOamManagerToProxy (matched by
 // its code), called with each engine's OAM manager after the frame's OBJs are placed.
 // Commits each 2D engine's pending HD text list at exact OAM flush time and resolves live OBJ palette & brightness.
+void st_train_tick(NtrCpu* c);  // (st_hooks.cpp: the train's gamepad controls, once a frame)
+
 extern "C" void st_text_oam_flush(NtrCpu* c) {
+    st_train_tick(c);
     int engine = -1;
     if (c->r[0] == st::addresses().oam_mgr_a) engine = 0;  // (the two OAM managers, A then B: st_hooks.cpp)
     else if (c->r[0] == st::addresses().oam_mgr_b) engine = 1;

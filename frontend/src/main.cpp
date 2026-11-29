@@ -58,6 +58,7 @@
 #define ST_DATA_NAME "SpiritTracks"
 #endif
 #include "st_stick.hpp"
+#include "st_train.hpp"
 #include "st_hooks.hpp"
 #include "st_text.hpp"
 #include "png.hpp"
@@ -251,6 +252,7 @@ struct Settings {
     int textures = 0;     // the 3D's textures with the GPU renderer: 0 the DS's pixels, 1 smooth, 2 sharp
     int fixes = 0;        // 3D fixes, bits: 1 fewer seams (GPU renderer's better polygons), 2 stable textures (no warp)
     bool hd_text = false; // render OBJ dialogue text with an embedded vector TrueType font
+    bool interp = false;  // the game's 30 fps 3D shown at 60 fps: a blended scene between two of its frames
     int language = kLangAuto;  // DS firmware language: -1 auto (system locale), 0-5 explicit DS code
 };
 
@@ -277,6 +279,7 @@ Settings load_settings(const fs::path& p) {
         else if (k == "textures") s.textures = std::clamp(std::atoi(v.c_str()), 0, 2);
         else if (k == "fixes") s.fixes = std::clamp(std::atoi(v.c_str()), 0, 3);
         else if (k == "hd_text") s.hd_text = v == "1";
+        else if (k == "interp") s.interp = v == "1";
         else if (k == "language") {
             const int parsed = parse_language(v);
             if (parsed >= kLangAuto) s.language = parsed;
@@ -306,6 +309,7 @@ void save_settings(const fs::path& p, const Settings& s) {
     f << "textures=" << s.textures << "\n";
     f << "fixes=" << s.fixes << "\n";
     f << "hd_text=" << (s.hd_text ? 1 : 0) << "\n";
+    f << "interp=" << (s.interp ? 1 : 0) << "\n";
     f << "language=" << language_name(s.language) << "\n";
 }
 
@@ -324,6 +328,7 @@ ntr::VideoSettings video_for(const Settings& s) {
                           : s.textures == 2 ? ntr::TextureSmoothing::Sharp : ntr::TextureSmoothing::Off;
     v.better_polygons = (s.fixes & 1) != 0;  // (seams between polygons in upscaled 3D)
     v.stable_textures = (s.fixes & 2) != 0;  // (textures the DS bends with the view, smeared)
+    v.interpolate = s.gpu && s.interp;
     return v;
 }
 
@@ -560,6 +565,7 @@ public:
         if (continue_ && f == 2) continue_ = false, start_load(kResumeSlot);
         if (const int slot = s_.state_save.exchange(0)) start_save(slot);
         if (const int slot = s_.state_load.exchange(0)) start_load(slot);
+        train_touch(live, touching, tx, ty);
         ntr::set_mic_blow(blow);
         ntr::set_mic_sample(blow_sample);
         rt_->set_buttons(held, pressed);
@@ -906,6 +912,7 @@ private:
             ms.fixes = view.fixes;
             ms.compute = view.compute;
             ms.hd_text = view.hd_text;
+            ms.interp = view.interp;
             ms.language = view.language;
             ms.europe = s_.europe;
             const int layer = view.layout == Layout::Top ? 0 : 1;  // the screen the player looks at
@@ -953,7 +960,37 @@ private:
     ntr::Frame last_{};  // (a copy: the runtime's goes when on_frame returns)
     bool have_last_ = false;
     int save_slot_ = 0, load_slot_ = 0;  // a save or load under way
-    std::vector<uint8_t> load_hd_text_;  // the HD text saved beside the state being loaded (st_text.hpp)
+    std::vector<uint8_t> load_hd_text_;
+    int whistle_frame_ = -1;  // the whistle cord being pulled (train_touch): its frame, or -1
+    bool train_ls_ = false;   // the left stick's click, last frame
+
+    // The train's gamepad controls (st_train.hpp) that are touches: B or the left stick's click pulls the whistle cord
+    // (the top right of the touch screen, pulled down over half a second), and the right stick touches the picture
+    // where it points (Link and the view turn that way, and back when it is let go). A finger on the screen comes first.
+    void train_touch(bool live, bool& touching, int& tx, int& ty) {
+        const bool ls = live && st::train::ls_held.load();  // (a scripted run: B only, from the script)
+        const bool pull = st::train::whistle.exchange(false) || (ls && !train_ls_);
+        train_ls_ = ls;
+        if (touching || !st::train::active.load()) {
+            whistle_frame_ = -1;
+            return;
+        }
+        if (pull && whistle_frame_ < 0) whistle_frame_ = 0;
+        if (whistle_frame_ >= 0) {
+            const int k = whistle_frame_++;
+            if (k >= 27) whistle_frame_ = -1;
+            if (k < 2 || k >= 25) return;  // (released first and after: a new touch, on the cord)
+            touching = true, tx = 238;
+            ty = k < 5 ? 15 : k < 7 ? 25 : k < 9 ? 35 : k < 11 ? 45 : 55;
+            return;
+        }
+        if (!live) return;
+        const float x = float(st::train::look_x.load()) / 1000.0f, y = float(st::train::look_y.load()) / 1000.0f;
+        if (std::hypot(x, y) < 0.25f) return;
+        touching = true;
+        tx = 110 + int(std::lround(x * 100.0f));  // (left of the lever and the cord, below the timer, above the bar)
+        ty = 100 + int(std::lround(y * 65.0f));
+    }  // the HD text saved beside the state being loaded (st_text.hpp)
     bool continue_ = false, resume_ = false;  // (set_resume)
     bool resume_cleared_ = false;  // the resume state was deleted as older than a cartridge save
     bool resume_pending_ = false;  // the resume state was asked for while another state was being saved
@@ -1258,7 +1295,8 @@ int main(int argc, char** argv) {
     fs::path rom_path, save_path, data_dir, script_path, module_path = st::default_module_path();
     uint64_t exit_after = 0;
     bool fullscreen_arg = false, unpaced = false, read_only_save = false, continue_arg = false, wide_arg = false, wide21_arg = false, wide1610_arg = false;
-    bool fps_probe_arg = false, hd_text_arg = false, setup_arg = false;
+    bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, gx_probe_arg = false, setup_arg = false;
+    uint64_t gx_dump_arg = 0;
     std::string renderer_arg, textures_arg;
     int scale_arg = 0, fixes_arg = -1, language_arg = -2;
     for (int i = 1; i < argc; i++) {
@@ -1282,6 +1320,9 @@ int main(int argc, char** argv) {
         else if (a == "--textures" && has) textures_arg = argv[++i];
         else if (a == "--fixes" && has) fixes_arg = std::atoi(argv[++i]);
         else if (a == "--hd-text") hd_text_arg = true;
+        else if (a == "--interp") interp_arg = true;
+        else if (a == "--gx-probe") gx_probe_arg = true;  // (with --interp: how many scenes are blended, per second)
+        else if (a == "--gx-dump" && has) gx_dump_arg = std::strtoull(argv[++i], nullptr, 10);  // (gx_scene.txt)
         else if (a == "--setup") setup_arg = true;  // (PC: build the game again from the kept ROM, or a new one)
         else if (a == "--language" && has) {
             language_arg = parse_language(argv[++i]);
@@ -1393,6 +1434,7 @@ int main(int argc, char** argv) {
     else if (textures_arg == "sharp") settings.textures = 2;
     if (fixes_arg >= 0 && fixes_arg <= 3) settings.fixes = fixes_arg;
     if (hd_text_arg) settings.hd_text = true;
+    if (interp_arg) settings.interp = true;
     if (language_arg >= kLangAuto) settings.language = language_arg;
     if (renderer_arg == "gpu" || renderer_arg == "compute") settings.gpu = settings.compute = true;
     else if (renderer_arg == "opengl") settings.gpu = true, settings.compute = false;
@@ -1446,6 +1488,8 @@ int main(int argc, char** argv) {
     args.options.console_name = "Link";
     args.options.language = resolve_language(settings.language, is_europe);
     args.options.fps_probe = fps_probe_arg;
+    args.options.gx_dump_at_frame = gx_dump_arg;
+    args.options.gx_probe = gx_probe_arg;
     args.options.video = video_for(settings);
     st::set_wide_extra(args.options.video.wide_extra);
     std::fprintf(stderr, "save: %s (%zu bytes), language: %s\n", save_path.string().c_str(), args.options.save_data.size(),
@@ -1537,6 +1581,7 @@ int main(int argc, char** argv) {
         ms.fixes = settings.fixes;
         ms.compute = settings.compute;
         ms.hd_text = settings.hd_text;
+        ms.interp = settings.interp;
         ms.language = settings.language;
         ms.europe = is_europe;
         return ms;
@@ -1544,7 +1589,8 @@ int main(int argc, char** argv) {
     auto menu_done = [&](const st::MenuState& ms, st::MenuResult r) {
         const bool video = ms.gpu != settings.gpu || ms.compute != settings.compute || ms.scale != settings.scale ||
                            ms.wide != settings.wide || (ms.wide && ms.wide_mode != settings.wide_mode) ||
-                           ms.textures != settings.textures || ms.fixes != settings.fixes;
+                           ms.textures != settings.textures || ms.fixes != settings.fixes ||
+                           ms.interp != settings.interp;
         const bool lang_changed = ms.language != settings.language;
         if (r == st::MenuResult::Quit) request_quit();
         settings.layout = ms.layout, settings.gpu = ms.gpu, settings.scale = ms.scale;
@@ -1555,6 +1601,7 @@ int main(int argc, char** argv) {
         if (ms.wide) settings.wide_mode = ms.wide_mode;
         settings.textures = ms.textures;
         settings.fixes = ms.fixes;
+        settings.interp = ms.interp;
         settings.compute = ms.compute;
         settings.language = ms.language;
         if (ms.hd_text != settings.hd_text) {
@@ -1694,6 +1741,15 @@ int main(int argc, char** argv) {
             }
             shared.stick_x = int(std::clamp(sx, -1.0f, 1.0f) * 1000.0f);
             shared.stick_y = int(std::clamp(sy, -1.0f, 1.0f) * 1000.0f);
+        }
+        // The train's controls (st_train.hpp): the right stick and the left stick's click.
+        {
+            const bool on = pad && !menu_open;
+            const float rx = on ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0f : 0.0f;
+            const float ry = on ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY) / 32767.0f : 0.0f;
+            st::train::look_x = int(std::clamp(rx, -1.0f, 1.0f) * 1000.0f);
+            st::train::look_y = int(std::clamp(ry, -1.0f, 1.0f) * 1000.0f);
+            st::train::ls_held = on && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_STICK);
         }
         shared.fast_forward = !menu_open && keys[SDL_SCANCODE_GRAVE];
         // The microphone: M, or the right stick's click, is generated noise (shouting); N plays the bundled blow sample.

@@ -218,7 +218,9 @@ PC: [scripts/README.md](scripts/README.md).
 **PC:** the mouse is the stylus. Arrows = D-pad, X/Z/S/A = A/B/X/Y, Q/W = L/R, Enter/Right Shift = Start/Select.
 M (hold) = blow into the microphone, C (hold) = close the lid. F1 or Esc opens the menu. F5/F8 save/load a state.
 Tab/F2 switch screens, F3 sharp/smooth, F4 FPS counter, F11 fullscreen, F12 screenshot, \` (hold) fast-forward.
-Gamepads work too (the menu can make the left stick an analog stick).
+Gamepads work too (the menu can make the left stick an analog stick). On the train (Europe, revision 0): A / X move the
+gear lever a notch up / down, B or the left stick's click blows the whistle, and the right stick looks around.
+The menu's "3D at 60 fps (GPU)" shows the game's 30 fps 3D at 60 (blended scenes, one frame of latency).
 
 **Android:** touch is the stylus. The small buttons are the menu (≡), TOP (the top screen), ⟳ (portrait), MAP (the
 minimap), MIC, BLOW and LID. The menu has the renderer, widescreen, HD text, save states, the analog stick and

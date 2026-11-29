@@ -111,6 +111,7 @@ public:
     // CP15 wait for interrupt (OS_Halt) or the BIOS's Halt; `from_os_halt`: the mcr in OS_Halt, after which the IRQ
     // that wakes the CPU is taken at once, at a PC known to be OS_Halt's return.
     void halt(bool from_os_halt = false);
+    void vblank_wake_lead();  // (halt: let the ARM7 handle a waking VBlank first)
     u32 os_halt_return_pc();
     void swi(u32 number, u32 pc);
     u32 mrc(u32 cp, u32 op1, u32 crn, u32 crm, u32 op2);

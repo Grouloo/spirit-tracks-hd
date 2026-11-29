@@ -225,13 +225,45 @@ void test_degenerate_falls_back() {
     CHECK(near(linear(out, 0x19)[0], 0.125, 0.001));
 }
 
-void test_camera_stays_element_wise() {
-    // The camera is blended element-wise: cos 20 = 0.94 halfway towards 1 is 0.97, not cos 10 = 0.985.
+void test_camera_turns() {
+    // A camera turning 20 degrees in place is 10 degrees halfway, with the world its size: cos 10, not the 0.97 of an
+    // element-wise blend (which shrinks the picture while the camera turns).
     const auto a = turning_scene(0, 1, 0), b = turning_scene(0, 1, 20);
     auto out = b;
     const auto r = ntr::gx::blend(a, b, out, 1, 2);
     CHECK(!r.cut);
-    CHECK(near(linear(out, 0x17)[0], (1 + std::cos(20 * 3.14159265358979323846 / 180)) / 2, 0.001));
+    const auto m = linear(out, 0x17);
+    CHECK(near(m[0], std::cos(10 * 3.14159265358979323846 / 180), 0.001));
+    CHECK(near(row_length(m, 0), 1, 0.001));
+}
+
+// A camera orbiting a target at (0, 0, 8): turned by `yaw` about y, always 10 units in front of it.
+std::vector<Entry> orbit_scene(double yaw) {
+    auto s = turning_scene(0, 1, yaw);
+    const double r = yaw * 3.14159265358979323846 / 180, c = std::cos(r), n = std::sin(r);
+    // R (rows): (c, 0, -n), (0, 1, 0), (n, 0, c); the target drawn at (0, 0, 10): t = (0, 0, 10) - T R.
+    const double tx = -(8 * n), tz = 10 - (8 * c);
+    const double t[3] = {tx, 0, tz};
+    int seen = 0;
+    for (auto& e : s)
+        if (e.op == 0x17 && seen++ >= 9) e.param = uint32_t(int32_t(std::lround(t[seen - 10] * 4096)));
+    return s;
+}
+
+void test_camera_orbit() {
+    // Halfway through a 28-degree orbit the target is still 10 units straight ahead (a chord would bring it closer).
+    const auto a = orbit_scene(0), b = orbit_scene(28);
+    auto out = b;
+    const auto r = ntr::gx::blend(a, b, out, 1, 2);
+    CHECK(!r.cut);
+    const auto m = linear(out, 0x17);
+    double t[3];
+    for (int k = 0; k < 3; k++) t[k] = int32_t(param(out, 0x17, 0, 9 + k)) / 4096.0;
+    const double x = 8 * m[6] + t[0], y = 8 * m[7] + t[1], z = 8 * m[8] + t[2];
+    CHECK(near(x, 0, 0.01));
+    CHECK(near(y, 0, 0.01));
+    CHECK(near(z, 10, 0.01));
+    CHECK(near(yaw_of(m), 14, 0.1));
 }
 
 void test_identical_scenes() {
@@ -256,7 +288,8 @@ int main() {
     test_rotation_with_scale();
     test_rotation_snap();
     test_degenerate_falls_back();
-    test_camera_stays_element_wise();
+    test_camera_turns();
+    test_camera_orbit();
     test_identical_scenes();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

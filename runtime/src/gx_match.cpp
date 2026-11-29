@@ -270,6 +270,84 @@ Linear blend_linear(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& 
     return Linear::Blended;
 }
 
+bool invert(const Mat3& m, Mat3& out) {
+    const double d = det(m);
+    if (std::abs(d) < 1e-12) return false;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            const int i1 = (i + 1) % 3, i2 = (i + 2) % 3, j1 = (j + 1) % 3, j2 = (j + 2) % 3;
+            out[j][i] = (m[i1][j1] * m[i2][j2] - m[i1][j2] * m[i2][j1]) / d;
+        }
+    return true;
+}
+
+// Row vector times matrix (the DS's convention: a point p is drawn at p M + t).
+std::array<double, 3> vec_mul(const std::array<double, 3>& v, const Mat3& m) {
+    std::array<double, 3> r{};
+    for (int j = 0; j < 3; j++) r[j] = v[0] * m[0][j] + v[1] * m[1][j] + v[2] * m[2][j];
+    return r;
+}
+
+// The camera, blended as the motion it is. Element-wise blending shrinks the world while the camera turns (by 1.5%
+// halfway through a 20-degree turn), and an interpolated frame shrunk between two that are not makes the picture
+// pulse as the camera turns. Here the rotation goes along the shortest arc (blend_linear), and the translation is
+// chosen so that the world points the two cameras see at the same place stay there: the axis the camera turned
+// about. Turning in place, that is the eye; orbiting a target (the game's camera around Link), the target; sliding
+// without turning, every point moves linearly, as element-wise. Found by least squares (the closest point of the axis
+// to the two eyes), and any slide along it is blended linearly. False when the matrices do not decompose (the caller
+// then blends element-wise).
+bool blend_camera(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& out, size_t ib, double t) {
+    const uint8_t op = out[ib].op;
+    int rows[3], trans;
+    if (!linear_rows(op, rows)) return false;
+    if (op == 0x16) trans = 12;
+    else if (op == 0x17) trans = 9;
+    else return false;
+    Mat3 ra, rb;
+    std::array<double, 3> ta, tb;
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 3; k++) {
+            ra[r][k] = int32_t(a[ia + rows[r] + k].param) / 4096.0;
+            rb[r][k] = int32_t(out[ib + rows[r] + k].param) / 4096.0;
+        }
+        ta[r] = int32_t(a[ia + trans + r].param) / 4096.0;
+        tb[r] = int32_t(out[ib + trans + r].param) / 4096.0;
+    }
+    Mat3 ia_inv, ib_inv;
+    if (!invert(ra, ia_inv) || !invert(rb, ib_inv)) return false;
+    // The eyes: the world points drawn at the view's origin, p R + t = 0.
+    const std::array<double, 3> na{-ta[0], -ta[1], -ta[2]}, nb{-tb[0], -tb[1], -tb[2]};
+    const std::array<double, 3> ea = vec_mul(na, ia_inv), eb = vec_mul(nb, ib_inv);
+    // W (Ra - Rb) = tb - ta, least squares, held near the eyes' midpoint along the axis (where it is free): W (D D^T
+    // + eps I) = (tb - ta) D^T + eps W0.
+    Mat3 d{};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) d[i][j] = ra[i][j] - rb[i][j];
+    const Mat3 ddt = mul(d, transpose(d));
+    const double size = ddt[0][0] + ddt[1][1] + ddt[2][2];
+    if (size < 1e-10) return false;  // (no turn: element-wise is exact)
+    const double eps = size * 1e-6;
+    Mat3 n = ddt;
+    for (int i = 0; i < 3; i++) n[i][i] += eps;
+    std::array<double, 3> rhs = vec_mul({tb[0] - ta[0], tb[1] - ta[1], tb[2] - ta[2]}, transpose(d));
+    for (int i = 0; i < 3; i++) rhs[i] += eps * (ea[i] + eb[i]) / 2;
+    Mat3 n_inv;
+    if (!invert(n, n_inv)) return false;
+    const std::array<double, 3> w = vec_mul(rhs, n_inv);
+    // Where the two cameras draw it, blended (they differ by the slide along the axis, and what least squares left).
+    const std::array<double, 3> wa = vec_mul(w, ra), wb = vec_mul(w, rb);
+    if (blend_linear(a, ia, out, ib, t) != Linear::Blended) return false;
+    Mat3 rm;
+    for (int r = 0; r < 3; r++)
+        for (int k = 0; k < 3; k++) rm[r][k] = int32_t(out[ib + rows[r] + k].param) / 4096.0;
+    const std::array<double, 3> wm = vec_mul(w, rm);
+    for (int r = 0; r < 3; r++) {
+        const double v = (wa[r] + ta[r]) + ((wb[r] + tb[r]) - (wa[r] + ta[r])) * t - wm[r];
+        out[ib + trans + r].param = uint32_t(int32_t(std::clamp(std::round(v * 4096.0), -2147483648.0, 2147483647.0)));
+    }
+    return true;
+}
+
 }  // namespace
 
 Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vector<Entry>& out, int num, int den) {
@@ -302,10 +380,14 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
             bool changed = false;
             for (size_t p = 0; p < len; p++) changed |= a[ja + p].param != b[jb + p].param;
             if (!changed) continue;
-            // Object matrices turn along the shortest arc. The camera stays element-wise: like RT64, which found
-            // cameras look better that way, and its jumps are what detects cuts.
+            // Object matrices turn along the shortest arc; the camera too, about the axis it turned about
+            // (blend_camera). (Its element-wise jumps are what detects cuts, above.)
             int rows[3];
             Linear linear = Linear::Unsupported;
+            if (jb == cam_b && blend_camera(a, ja, out, jb, double(num) / den)) {
+                for (size_t p = 0; p < len; p++) blended += a[ja + p].param != b[jb + p].param;
+                continue;
+            }
             if ((mode[jb] == 1 || mode[jb] == 2) && jb != cam_b && linear_rows(op, rows)) {
                 if (jumped(a, ja, out, jb, /*outside_3x3=*/true)) {
                     ++snapped;
