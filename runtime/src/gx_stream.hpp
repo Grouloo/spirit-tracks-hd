@@ -20,7 +20,17 @@ struct Scene {
     std::vector<uint8_t> start;    // the geometry engine's state when its first command ran (see save_state)
     uint32_t num_vertices = 0, num_polygons = 0;  // what it built
     uint64_t vblank = 0;           // the VBlank that swapped it in
+    // Engine A's sprites (OAM) while this scene was on screen: the game places them in the same tick as it builds the
+    // scene, and they change at the same VBlank (taken at the VBlank that replaces the scene).
+    std::array<uint16_t, 512> oam{};
+    bool has_oam = false;
 };
+
+// Sprites of engine A's OAM blended from `old` to `now` by num / den (as the scenes are): each sprite of `now` moves
+// back towards the one of `old` that matches it (the same tile, size and attributes, at most 48 pixels away; the same
+// slot first), and an affine sprite's matrix with it. Sprites without a match stay as in `now`.
+// Returns how many sprites moved.
+int blend_oam(const uint16_t* old, const uint16_t* now, uint16_t* out, int num, int den);
 
 class Streams {
 public:
@@ -41,12 +51,15 @@ public:
     // next one, as with 60 Hz interpolation). Makes that the render list, calls `render`, and puts the real render
     // list back. Returns what `render` returned, or 0 when there is nothing to blend (the emulated frame is current).
     uint32_t render_between(double x, const std::function<uint32_t()>& render);
+    // During render_between's `render`: engine A's sprites blended to the same moment (null: draw them as they are).
+    const uint16_t* between_oam() const { return between_oam_on_ ? between_oam_.data() : nullptr; }
 
     // Logs the statistics every 60 frames.
     void report(uint64_t frame);
 
 private:
     static void command_hook(void* self, uint8_t op, uint32_t param);
+    static void oam_hook(void* self, int engine, uint16_t* oam);
     static void vblank_hook(void* self, bool flushed);
     void on_command(uint8_t op, uint32_t param);
     void on_vblank(bool flushed);
@@ -73,6 +86,11 @@ private:
     std::array<melonDS::Polygon*, 2048> real_list_{};
     uint32_t real_count_ = 0, real_bank_ = 0;
     bool restore_pending_ = false;
+    // Sprites on an interpolated frame (60 fps): engine A's copy of OAM blended from the previous scene's.
+    std::array<uint16_t, 512> oam_from_{};
+    int oam_num_ = 0, oam_den_ = 0;  // 0: not this frame
+    std::array<uint16_t, 512> between_oam_{};
+    bool between_oam_on_ = false;
 
     // Statistics since the last report.
     std::string pattern_;
@@ -83,7 +101,7 @@ private:
     uint64_t diff_projection_ = 0;                                  // of which in the projection matrix
     uint64_t chunk_entries_ = 0, chunk_matched_ = 0;                // in the other pairs
     int checked_ = 0, check_failed_ = 0;
-    int interpolated_ = 0, not_interpolated_ = 0, cuts_ = 0, snapped_ = 0;
+    int interpolated_ = 0, not_interpolated_ = 0, cuts_ = 0, snapped_ = 0, sprites_moved_ = 0;
     double replay_ms_ = 0;
 };
 

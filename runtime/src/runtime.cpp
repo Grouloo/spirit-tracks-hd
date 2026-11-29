@@ -1067,7 +1067,7 @@ unsigned RuntimeImpl::render_between(double x) {
     auto* gl = dynamic_cast<melonDS::GLRenderer*>(&nds->GetRenderer());
     if (!gl) return 0;
     if (!between_) between_ = std::make_unique<GlBetween>();
-    return gx_->render_between(x, [&] { return between_->render(*gl); });
+    return gx_->render_between(x, [&] { return between_->render(*gl, gx_->between_oam()); });
 }
 
 const char* renderer_name(Renderer r) {

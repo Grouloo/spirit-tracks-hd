@@ -21,7 +21,8 @@ public:
 
     // Draws a frame from the current render list. Returns the output texture (a 2-layer array: the top and bottom
     // screens, like GLRenderer::GetFramebuffers), valid until the next call.
-    uint32_t render(melonDS::GLRenderer& renderer);
+    // With `oam`, engine A's sprites are drawn from it (its 512 halfwords) for this frame.
+    uint32_t render(melonDS::GLRenderer& renderer, const uint16_t* oam = nullptr);
 
 private:
     void ensure_size(int w, int h);

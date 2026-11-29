@@ -348,6 +348,109 @@ bool blend_camera(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& ou
     return true;
 }
 
+// A 4x3 affine matrix as the DS uses them: a point p is drawn at p R + t.
+struct Affine {
+    Mat3 r{};
+    std::array<double, 3> t{};
+};
+
+// The matrix of a 4x4 or 4x3 load at e[i] (false for other commands).
+bool read_affine(const std::vector<Entry>& e, size_t i, Affine& m) {
+    int rows[3], trans;
+    if (e[i].op == 0x16) trans = 12;
+    else if (e[i].op == 0x17) trans = 9;
+    else return false;
+    linear_rows(e[i].op, rows);
+    for (int k = 0; k < 3; k++) {
+        for (int c = 0; c < 3; c++) m.r[k][c] = int32_t(e[i + rows[k] + c].param) / 4096.0;
+        m.t[k] = int32_t(e[i + trans + k].param) / 4096.0;
+    }
+    return true;
+}
+
+void write_affine(std::vector<Entry>& e, size_t i, const Affine& m) {
+    int rows[3];
+    const int trans = e[i].op == 0x16 ? 12 : 9;
+    linear_rows(e[i].op, rows);
+    const auto fx = [](double v) { return uint32_t(int32_t(std::clamp(std::round(v * 4096.0), -2147483648.0, 2147483647.0))); };
+    for (int k = 0; k < 3; k++) {
+        for (int c = 0; c < 3; c++) e[i + rows[k] + c].param = fx(m.r[k][c]);
+        e[i + trans + k].param = fx(m.t[k]);
+    }
+}
+
+// x then y: p (x y) = (p x) y.
+Affine then(const Affine& x, const Affine& y) {
+    Affine m;
+    m.r = mul(x.r, y.r);
+    m.t = vec_mul(x.t, y.r);
+    for (int k = 0; k < 3; k++) m.t[k] += y.t[k];
+    return m;
+}
+
+bool inverse(const Affine& x, Affine& m) {
+    if (!invert(x.r, m.r)) return false;
+    m.t = vec_mul(x.t, m.r);
+    for (double& v : m.t) v = -v;
+    return true;
+}
+
+enum class World { Blended, Jumped, Unsupported };
+
+// A matrix the game loads whole (not the camera, and not multiplied onto it): a billboard, or any object whose matrix
+// the game made with the camera in it. Blended as itself, its turn and slide would be the view's (a straight line
+// across the picture) while the world around it turns with the camera (blend_camera): trees and rocks slid against
+// the ground while the train turned. Here it is taken back into the world with each scene's camera (M C^-1), blended
+// there (the rotation along the shortest arc, the translation in a straight line in the world), and put in front of
+// the blended camera.
+World blend_in_world(const std::vector<Entry>& a, size_t ia, const std::vector<Entry>& b, size_t ib,
+                     std::vector<Entry>& out, const Affine& cam_a, const Affine& cam_b, const Affine& cam_out, double t) {
+    Affine ma, mb, ca_inv, cb_inv;
+    if (!read_affine(a, ia, ma) || !read_affine(b, ib, mb) || !inverse(cam_a, ca_inv) || !inverse(cam_b, cb_inv))
+        return World::Unsupported;
+    const Affine oa = then(ma, ca_inv), ob = then(mb, cb_inv);  // the object in the world
+    for (int k = 0; k < 3; k++)
+        if (std::abs(ob.t[k] - oa.t[k]) > 16.0) return World::Jumped;  // (it moved 16 units or more: a jump)
+    Mat3 qa, qb;
+    if (!rotation_of(oa.r, qa) || !rotation_of(ob.r, qb)) return World::Unsupported;
+    if ((det(qa) < 0) != (det(qb) < 0)) return World::Unsupported;
+    if (det(qa) < 0) {
+        for (auto& row : qa)
+            for (double& v : row) v = -v;
+        for (auto& row : qb)
+            for (double& v : row) v = -v;
+    }
+    const Mat3 sa = mul(oa.r, transpose(qa)), sb = mul(ob.r, transpose(qb));
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            if (std::abs(sb[i][j] - sa[i][j]) > kJumpStretch) return World::Jumped;
+    Quat pa = to_quat(qa), pb = to_quat(qb);
+    double dot = pa[0] * pb[0] + pa[1] * pb[1] + pa[2] * pb[2] + pa[3] * pb[3];
+    if (dot < 0) {
+        for (double& v : pb) v = -v;
+        dot = -dot;
+    }
+    if (2 * std::acos(std::min(1.0, dot)) > kJumpAngle) return World::Jumped;
+    Quat q;
+    if (dot > 0.9999) {
+        for (int i = 0; i < 4; i++) q[i] = pa[i] + (pb[i] - pa[i]) * t;
+    } else {
+        const double half = std::acos(dot), sn = std::sin(half);
+        const double wa = std::sin((1 - t) * half) / sn, wb = std::sin(t * half) / sn;
+        for (int i = 0; i < 4; i++) q[i] = pa[i] * wa + pb[i] * wb;
+    }
+    const double len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (double& v : q) v /= len;
+    Mat3 st{};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) st[i][j] = sa[i][j] + (sb[i][j] - sa[i][j]) * t;
+    Affine o;
+    o.r = mul(st, from_quat(q));
+    for (int k = 0; k < 3; k++) o.t[k] = oa.t[k] + (ob.t[k] - oa.t[k]) * t;
+    write_affine(out, ib, then(o, cam_out));
+    return World::Blended;
+}
+
 }  // namespace
 
 Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vector<Entry>& out, int num, int den) {
@@ -370,6 +473,22 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
     }
     size_t blended = 0, snapped = 0;
     // Blends the matrix commands of a run of commands that is the same in both scenes.
+    // The game loads its camera again and again in one scene (Spirit Tracks: some fifteen times, before groups of
+    // objects). Every copy is blended as the camera is, so that what is drawn after each stays with the rest of the
+    // world while the camera turns (blended as an object, a copy's turn was another, and its objects slid against the
+    // world).
+    const auto is_camera = [&](size_t ja, size_t jb) {
+        if (cam_a == SIZE_MAX || cam_b == SIZE_MAX || b[jb].op != b[cam_b].op || a[ja].op != a[cam_a].op) return false;
+        const size_t len = size_t(entry_count(b[jb].op));
+        if (jb + len > b.size() || ja + len > a.size() || cam_a + len > a.size() || cam_b + len > b.size()) return false;
+        for (size_t p = 0; p < len; p++)
+            if (b[jb + p].param != b[cam_b + p].param || a[ja + p].param != a[cam_a + p].param) return false;
+        return true;
+    };
+    Affine cam_a_m, cam_b_m;
+    const bool have_cameras = cam_a != SIZE_MAX && cam_b != SIZE_MAX && a[cam_a].op == b[cam_b].op &&
+                              cam_a + entry_count(a[cam_a].op) <= a.size() && cam_b + entry_count(b[cam_b].op) <= b.size() &&
+                              read_affine(a, cam_a, cam_a_m) && read_affine(b, cam_b, cam_b_m);
     const auto blend_range = [&](size_t ia, size_t ib, size_t n) {
         for (size_t k = 0; k < n;) {
             const uint8_t op = out[ib + k].op;
@@ -384,11 +503,25 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
             // (blend_camera). (Its element-wise jumps are what detects cuts, above.)
             int rows[3];
             Linear linear = Linear::Unsupported;
-            if (jb == cam_b && blend_camera(a, ja, out, jb, double(num) / den)) {
+            if ((jb == cam_b || is_camera(ja, jb)) && blend_camera(a, ja, out, jb, double(num) / den)) {
                 for (size_t p = 0; p < len; p++) blended += a[ja + p].param != b[jb + p].param;
                 continue;
             }
-            if ((mode[jb] == 1 || mode[jb] == 2) && jb != cam_b && linear_rows(op, rows)) {
+            // A whole matrix loaded after the camera: blended in the world, before the blended camera.
+            if ((op == 0x16 || op == 0x17) && (mode[jb] == 1 || mode[jb] == 2) && have_cameras && jb > cam_b) {
+                Affine cam_out;
+                read_affine(out, cam_b, cam_out);
+                const World w = blend_in_world(a, ja, b, jb, out, cam_a_m, cam_b_m, cam_out, double(num) / den);
+                if (w == World::Blended) {
+                    for (size_t p = 0; p < len; p++) blended += out[jb + p].param != b[jb + p].param;
+                    continue;
+                }
+                if (w == World::Jumped) {
+                    ++snapped;
+                    continue;
+                }
+            }
+            if ((mode[jb] == 1 || mode[jb] == 2) && jb != cam_b && !is_camera(ja, jb) && linear_rows(op, rows)) {
                 if (jumped(a, ja, out, jb, /*outside_3x3=*/true)) {
                     ++snapped;
                     continue;

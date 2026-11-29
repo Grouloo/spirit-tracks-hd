@@ -1,5 +1,6 @@
 #include "gl_between.hpp"
 
+#include <cstring>
 #include <memory>
 
 #include "GPU.h"
@@ -42,6 +43,72 @@ struct Composite2D {
     using type = void (melonDS::GLRenderer2D::*)(int, int);
     friend type get(Composite2D);
 };
+
+// Engine A's sprites: its copy of OAM, the sprite list built from it, and the passes that draw them.
+struct OamCopy {
+    using type = melonDS::u16 (melonDS::GLRenderer2D::*)[512];
+    friend type get(OamCopy);
+};
+struct NumSprites {
+    using type = int melonDS::GLRenderer2D::*;
+    friend type get(NumSprites);
+};
+struct UseMosaic {
+    using type = bool melonDS::GLRenderer2D::*;
+    friend type get(UseMosaic);
+};
+struct LastSpriteLine {
+    using type = int melonDS::GLRenderer2D::*;
+    friend type get(LastSpriteLine);
+};
+struct VramObj {
+    using type = GLuint melonDS::GLRenderer2D::*;
+    friend type get(VramObj);
+};
+struct PalObj {
+    using type = GLuint melonDS::GLRenderer2D::*;
+    friend type get(PalObj);
+};
+struct UpdateOam {
+    using type = void (melonDS::GLRenderer2D::*)(int, int);
+    friend type get(UpdateOam);
+};
+struct Prerender {
+    using type = void (melonDS::GLRenderer2D::*)();
+    friend type get(Prerender);
+};
+struct DrawSprites {
+    using type = void (melonDS::GLRenderer2D::*)(int);
+    friend type get(DrawSprites);
+};
+template struct Grant<OamCopy, &melonDS::GLRenderer2D::OAM>;
+template struct Grant<NumSprites, &melonDS::GLRenderer2D::NumSprites>;
+template struct Grant<UseMosaic, &melonDS::GLRenderer2D::SpriteUseMosaic>;
+template struct Grant<LastSpriteLine, &melonDS::GLRenderer2D::LastSpriteLine>;
+template struct Grant<VramObj, &melonDS::GLRenderer2D::VRAMTex_OBJ>;
+template struct Grant<PalObj, &melonDS::GLRenderer2D::PalTex_OBJ>;
+template struct Grant<UpdateOam, &melonDS::GLRenderer2D::UpdateOAM>;
+template struct Grant<Prerender, &melonDS::GLRenderer2D::PrerenderSprites>;
+template struct Grant<DrawSprites, &melonDS::GLRenderer2D::DoRenderSprites>;
+
+// Builds engine A's sprite list from `oam` (its copy of OAM is set to it) and, with `draw`, draws the sprite layer.
+void sprites_from(melonDS::GLRenderer2D& e, const melonDS::u16* oam, bool draw) {
+    std::memcpy(e.*get(OamCopy{}), oam, 1024);
+    e.*get(NumSprites{}) = 0;
+    e.*get(UseMosaic{}) = false;
+    (e.*get(UpdateOam{}))(0, 192);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, e.*get(VramObj{}));
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, e.*get(PalObj{}));
+    (e.*get(Prerender{}))();
+    if (!draw) return;
+    int& last = e.*get(LastSpriteLine{});
+    const int kept = last;
+    last = 0;
+    (e.*get(DrawSprites{}))(192);
+    last = kept;
+}
 
 template struct Grant<Output3D, &melonDS::GLRenderer::OutputTex3D>;
 template struct Grant<OutputFBs, &melonDS::GLRenderer::FPOutputFB>;
@@ -105,7 +172,7 @@ void GlBetween::ensure_size(int w, int h) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
-uint32_t GlBetween::render(melonDS::GLRenderer& r) {
+uint32_t GlBetween::render(melonDS::GLRenderer& r, const uint16_t* oam) {
     const GLuint tex3d = r.*get(Output3D{});
     GLint w = 0, h = 0;
     glBindTexture(GL_TEXTURE_2D, tex3d);
@@ -117,7 +184,15 @@ uint32_t GlBetween::render(melonDS::GLRenderer& r) {
     copy_texture(read_fb_, draw_fb_, tex3d, saved_3d_, w, h);
     r.Start3DRendering();  // the 3D of the current render list, into the renderer's 3D output
     auto& engine_a = static_cast<melonDS::GLRenderer2D&>(*(r.*get(Engine2DA{})));
+    // Its sprites where the blended moment puts them (and its own sprite list back after: the next emulated frame
+    // goes on from it).
+    melonDS::u16 real[512];
+    if (oam) {
+        std::memcpy(real, engine_a.*get(OamCopy{}), sizeof real);
+        sprites_from(engine_a, oam, true);
+    }
     (engine_a.*get(Composite2D{}))(0, 192);  // engine A's screen again, with that 3D
+    if (oam) sprites_from(engine_a, real, false);
     // The final pass (screen order, master brightness) into our output instead of the renderer's back buffer.
     GLuint(&fbs)[2] = r.*get(OutputFBs{});
     const int back = r.*get(BackBuffer{});

@@ -3,6 +3,7 @@
 #include "st_text.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -178,9 +179,28 @@ namespace {
 constexpr uint32_t kTrainControlsState = 0x02138F60, kTrainControlsStateEnd = 0x02138FC0;
 constexpr uint32_t kHeapUsed = 0x5544;  // NitroSDK's expanded heap: a used block's header ('UD'), 0x10 before it
 constexpr uint32_t kNotch = 0x1FC;      // the gear lever: 3 full speed, 2 slow, 1 neutral, 0 reverse
-uint32_t g_train = 0;                   // the train controls object, while it is there
+std::array<uint32_t, 8> g_trains{};     // the train controls objects (live, and dead copies), while on the train
+int g_train_count = 0;
 int g_train_scan = 0;
 uint32_t g_train_vblank = 0;
+
+// The game's own test, UnkStruct_027e09a4::IsTrain (ITCM 0x01FFD3D8), done with reads: the current course's entry
+// (UnkStruct_027e09a0::GetCourseEntry: *(*(*0x027E09A0) + course * 4), course = **0x027E09A4), and its type (+ 0x10)
+// in the table at 0x020B21C4 is 30 on the train. (Off the train the controls object can still be in memory: the game
+// drops its heaps whole when the scene changes, so the object alone does not say the train is on.)
+bool on_train(NtrCpu* c) {
+    const auto ram = [](uint32_t p) { return p - 0x02000000u < 0x400000u; };
+    const uint32_t self = ntr_rd32(c, 0x027E09A4), courses = ntr_rd32(c, 0x027E09A0);
+    if (!ram(self) || !ram(courses)) return false;
+    const uint32_t table = ntr_rd32(c, courses);
+    if (!ram(table)) return false;
+    const uint32_t course = ntr_rd32(c, self);
+    if (course > 0x1000) return false;
+    const uint32_t entry = ntr_rd32(c, table + course * 4);
+    if (!ram(entry)) return false;
+    const uint32_t type = ntr_rd32(c, entry + 0x10);
+    return type < 0x100 && ntr_rd32(c, 0x020B21C4 + type * 4) == 0x1E;
+}
 
 bool is_train_controls(NtrCpu* c, uint32_t obj) {
     const uint32_t state = ntr_rd32(c, obj);
@@ -191,17 +211,31 @@ bool is_train_controls(NtrCpu* c, uint32_t obj) {
 
 void st_train_tick(NtrCpu* c) {
     if (A != &kEur) return;
-    if (g_train && !is_train_controls(c, g_train)) g_train = 0;
-    if (!g_train) {
+    if (!on_train(c)) {
+        g_train_count = 0;
+        g_train_scan = 60;  // (the first frame on the train looks at once)
         st::train::active = false;
-        if (++g_train_scan < 60) return;  // (a look through the heap about once a second, off the train)
-        g_train_scan = 0;
-        for (uint32_t a = 0x020C0010; a < 0x023E0000 && !g_train; a += 4)
-            if (ntr_rd32(c, a) - kTrainControlsState < kTrainControlsStateEnd - kTrainControlsState && is_train_controls(c, a))
-                g_train = a;
-        if (!g_train) return;
+        return;
     }
-    st::train::active = true;
+    // Every object that looks like the controls: dead copies from an earlier trip (or the title's demo) can still be
+    // in memory, whole, and the first one found was not always the live one. A notch is written to each (a dead copy
+    // is nobody's). Looked for again about once a second while on the train, as the live one can come later.
+    int kept = 0;
+    for (int i = 0; i < g_train_count; i++)
+        if (is_train_controls(c, g_trains[size_t(i)])) g_trains[size_t(kept++)] = g_trains[size_t(i)];
+    g_train_count = kept;
+    if (++g_train_scan >= 60 || g_train_count == 0) {
+        if (g_train_scan >= 60 || g_train_scan % 15 == 0) {
+            g_train_scan = 0;
+            g_train_count = 0;
+            for (uint32_t a = 0x020C0010; a < 0x02400000 && g_train_count < int(g_trains.size()); a += 4)
+                if (ntr_rd32(c, a) - kTrainControlsState < kTrainControlsStateEnd - kTrainControlsState &&
+                    is_train_controls(c, a))
+                    g_trains[size_t(g_train_count++)] = a;
+        }
+    }
+    st::train::active = g_train_count > 0;
+    if (!g_train_count) return;
     // Once per game frame (the projection may be loaded more than once in one): the buttons pressed in it.
     const uint32_t vblank = ntr_rd32(c, 0x027FFC3C);
     if (vblank == g_train_vblank) return;
@@ -210,8 +244,12 @@ void st_train_tick(NtrCpu* c) {
     if (in - 0x02000000u >= 0x400000u) return;
     const uint32_t pressed = ntr_rd16(c, in + 0x122);
     constexpr uint32_t kA = 0x001, kB = 0x002, kY = 0x800;  // (the DS's: on an Xbox pad B, A and X)
-    const int notch = int(ntr_rd32(c, g_train + kNotch));
-    const int want = std::clamp(notch + ((pressed & kB) ? 1 : 0) - ((pressed & kY) ? 1 : 0), 0, 3);
-    if (want != notch) ntr_wr32(c, g_train + kNotch, uint32_t(want));
+    const int step = ((pressed & kB) ? 1 : 0) - ((pressed & kY) ? 1 : 0);
+    for (int i = 0; step && i < g_train_count; i++) {
+        const uint32_t obj = g_trains[size_t(i)];
+        const int notch = int(ntr_rd32(c, obj + kNotch));
+        const int want = std::clamp(notch + step, 0, 3);
+        if (want != notch) ntr_wr32(c, obj + kNotch, uint32_t(want));
+    }
     if (pressed & kA) st::train::whistle = true;
 }

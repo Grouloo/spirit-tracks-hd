@@ -4,10 +4,17 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <utility>
 
 #include "gx_hook.hpp"
 #include "runtime_internal.hpp"
+
+namespace melonDS {
+// (GPU2D_OpenGL.cpp, patched: third_party/CMakeLists.txt) Called with a 2D engine's copy of OAM as it takes it.
+void (*FfccOamHook)(void*, int, u16*) = nullptr;
+void* FfccOamHookContext = nullptr;
+}  // namespace melonDS
 
 namespace ntr::gx {
 
@@ -94,6 +101,8 @@ Streams::Streams(melonDS::GPU3D& gpu3d) : g_(gpu3d) {
     melonDS::FfccGxCommandHookContext = this;
     melonDS::FfccGxCommandHook = &Streams::command_hook;
     melonDS::FfccGxVBlankHook = &Streams::vblank_hook;
+    melonDS::FfccOamHookContext = this;
+    melonDS::FfccOamHook = &Streams::oam_hook;
 }
 
 Streams::~Streams() {
@@ -101,10 +110,20 @@ Streams::~Streams() {
     melonDS::FfccGxCommandHook = nullptr;
     melonDS::FfccGxVBlankHook = nullptr;
     melonDS::FfccGxCommandHookContext = nullptr;
+    melonDS::FfccOamHook = nullptr;
+    melonDS::FfccOamHookContext = nullptr;
 }
 
 void Streams::command_hook(void* self, uint8_t op, uint32_t param) { static_cast<Streams*>(self)->on_command(op, param); }
 void Streams::vblank_hook(void* self, bool flushed) { static_cast<Streams*>(self)->on_vblank(flushed); }
+
+void Streams::oam_hook(void* self, int engine, uint16_t* oam) {
+    Streams& s = *static_cast<Streams*>(self);
+    if (engine != 0 || !s.oam_den_) return;
+    std::array<uint16_t, 512> now;
+    std::memcpy(now.data(), oam, sizeof now);
+    s.sprites_moved_ += blend_oam(s.oam_from_.data(), now.data(), oam, s.oam_num_, s.oam_den_);
+}
 
 void Streams::on_command(uint8_t op, uint32_t param) {
     if (current_.entries.empty() && (check || interpolate || display_rate)) save_state(g_, current_.start);
@@ -120,6 +139,11 @@ void Streams::on_command(uint8_t op, uint32_t param) {
 
 void Streams::on_vblank(bool flushed) {
     ++vblanks_;
+    // The frame after one with blended sprites shows the game's own again: the 2D engine copies OAM afresh.
+    if (oam_den_) {
+        oam_den_ = 0;
+        g_.GPU.OAMDirty |= 1;
+    }
     // The frame after an interpolated one shows the real scene, unless a new scene replaced it already.
     if (restore_pending_) {
         if (!flushed) restore_real();
@@ -129,6 +153,11 @@ void Streams::on_vblank(bool flushed) {
     Scene scene = std::move(done_.back());
     done_.clear();
     scene.vblank = vblanks_;
+    // (The game has not written the new scene's sprites yet: OAM still holds the outgoing scene's.)
+    if (have_prev_) {
+        std::memcpy(prev_.oam.data(), g_.GPU.OAM, sizeof prev_.oam);
+        prev_.has_oam = true;
+    }
     if (have_prev_) {
         if (probe) add_probe(prev_, scene);
         if (dump_at_vblank && scene.vblank >= dump_at_vblank) {
@@ -233,6 +262,12 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
     }
     replay(scene, entries);
     ++interpolated_;
+    // This frame's sprites, which the game writes after this VBlank, at the same moment (Streams::oam_hook).
+    if (prev.has_oam) {
+        oam_from_ = prev.oam;
+        oam_num_ = gap - 1;
+        oam_den_ = gap;
+    }
 }
 
 uint32_t Streams::render_between(double x, const std::function<uint32_t()>& render) {
@@ -248,7 +283,13 @@ uint32_t Streams::render_between(double x, const std::function<uint32_t()>& rend
         const Blend b = blend(older_.entries, prev_.entries, entries, int(since / gap * kDen), kDen);
         if (!b.cut && b.blended) {
             replay(prev_, entries);
+            // The sprites with it: from the older scene's to the ones on screen now (the latest scene's).
+            between_oam_on_ = older_.has_oam;
+            if (between_oam_on_)
+                sprites_moved_ += blend_oam(older_.oam.data(), reinterpret_cast<const uint16_t*>(g_.GPU.OAM), between_oam_.data(),
+                          int(since / gap * kDen), kDen);
             out = render();
+            between_oam_on_ = false;
             restore_real();
             restore_pending_ = false;
             ++interpolated_;
@@ -263,6 +304,69 @@ uint32_t Streams::render_between(double x, const std::function<uint32_t()>& rend
     out = render();
     g_.RenderFrameIdentical = identical;
     return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sprites
+
+int blend_oam(const uint16_t* old, const uint16_t* now, uint16_t* out, int num, int den) {
+    std::memcpy(out, now, 1024);
+    if (den <= 0 || num >= den) return 0;
+    int moved = 0;
+    struct Sprite {
+        int x = 0, y = 0, group = -1;
+        uint64_t key = 0;
+        bool on = false;
+    };
+    const auto decode = [](const uint16_t* o, int i) {
+        Sprite s;
+        const uint16_t a0 = o[i * 4], a1 = o[i * 4 + 1], a2 = o[i * 4 + 2];
+        const bool affine = (a0 & 0x100) != 0;
+        s.on = affine || !(a0 & 0x200);
+        if (affine) s.group = (a1 >> 9) & 31;
+        s.y = a0 & 0xFF;
+        if (s.y >= 192) s.y -= 256;
+        s.x = a1 & 0x1FF;
+        if (s.x >= 256) s.x -= 512;
+        // Shape, colours, mode and the rest of attribute 0; the size (and flips); the tile, priority and palette.
+        s.key = uint64_t(a0 & 0xFF00) << 32 | uint64_t(a1 & (affine ? 0xC000 : 0xF000)) << 16 | a2;
+        return s;
+    };
+    std::array<Sprite, 128> a, b;
+    for (int i = 0; i < 128; i++) a[size_t(i)] = decode(old, i), b[size_t(i)] = decode(now, i);
+    constexpr int kFar = 48;
+    std::array<bool, 128> used{};
+    std::array<bool, 32> group_done{};
+    const auto back = [&](int from, int to) { return to + (from - to) * (den - num) / den; };
+    for (int j = 0; j < 128; j++) {
+        const Sprite& s = b[size_t(j)];
+        if (!s.on) continue;
+        const auto dist = [&](const Sprite& o) { return std::max(std::abs(o.x - s.x), std::abs(o.y - s.y)); };
+        int match = -1;
+        if (a[size_t(j)].on && !used[size_t(j)] && a[size_t(j)].key == s.key && dist(a[size_t(j)]) <= kFar) match = j;
+        if (match < 0) {
+            int best = kFar + 1;
+            for (int i = 0; i < 128; i++)
+                if (a[size_t(i)].on && !used[size_t(i)] && a[size_t(i)].key == s.key && dist(a[size_t(i)]) < best)
+                    best = dist(a[size_t(i)]), match = i;
+        }
+        if (match < 0) continue;
+        used[size_t(match)] = true;
+        const Sprite& o = a[size_t(match)];
+        const int x = back(o.x, s.x), y = back(o.y, s.y);
+        moved += x != s.x || y != s.y;
+        out[j * 4] = uint16_t((now[j * 4] & ~0xFF) | (y & 0xFF));
+        out[j * 4 + 1] = uint16_t((now[j * 4 + 1] & ~0x1FF) | (x & 0x1FF));
+        // An affine sprite's matrix (4 parameters, 8.8, in the fourth word of four slots), if it moved a little.
+        if (s.group >= 0 && o.group >= 0 && !group_done[size_t(s.group)]) {
+            group_done[size_t(s.group)] = true;
+            for (int m = 0; m < 4; m++) {
+                const int from = int16_t(old[(o.group * 4 + m) * 4 + 3]), to = int16_t(now[(s.group * 4 + m) * 4 + 3]);
+                if (std::abs(from - to) < 0x100) out[(s.group * 4 + m) * 4 + 3] = uint16_t(back(from, to));
+            }
+        }
+    }
+    return moved;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -349,12 +453,13 @@ void Streams::report(uint64_t frame) {
         log("gx-check: frame %llu: replayed %d scenes, %d differ from the real polygon list, %.2f ms per replay\n",
             (unsigned long long)frame, checked_, check_failed_, checked_ ? replay_ms_ / checked_ : 0.0);
     if ((interpolate || display_rate) && probe)
-        log("gx-interp: frame %llu: interpolated %d scenes, %d not (%d camera cuts), %d matrices snapped, %.2f ms per "
-            "replay\n",
-            (unsigned long long)frame, interpolated_, not_interpolated_, cuts_, snapped_,
+        log("gx-interp: frame %llu: interpolated %d scenes, %d not (%d camera cuts), %d matrices snapped, %d sprites "
+            "moved, %.2f ms per replay\n",
+            (unsigned long long)frame, interpolated_, not_interpolated_, cuts_, snapped_, sprites_moved_,
             interpolated_ ? replay_ms_ / interpolated_ : 0.0);
     pattern_.clear();
     scenes_ = identical_ = checked_ = check_failed_ = interpolated_ = not_interpolated_ = cuts_ = snapped_ = 0;
+    sprites_moved_ = 0;
     entries_ = matrix_params_ = vertex_params_ = diff_matrix_ = diff_vertex_ = diff_other_ = diff_projection_ = 0;
     chunk_entries_ = chunk_matched_ = same_matrix_ = same_vertex_ = 0;
     replay_ms_ = 0;

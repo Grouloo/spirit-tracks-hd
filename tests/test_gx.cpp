@@ -266,6 +266,53 @@ void test_camera_orbit() {
     CHECK(near(yaw_of(m), 14, 0.1));
 }
 
+// The orbit scene with the camera loaded a second time (as the game does before groups of objects).
+std::vector<Entry> orbit_twice(double yaw) {
+    auto s = orbit_scene(yaw);
+    std::vector<Entry> cam;
+    for (const auto& e : s)
+        if (e.op == 0x17) cam.push_back(e);
+    auto at = s.end() - 1;  // (before the flush)
+    s.insert(at, cam.begin(), cam.end());
+    return s;
+}
+
+void test_camera_copies() {
+    // Every copy of the camera is blended as the camera: the objects drawn after it stay with the world.
+    const auto a = orbit_twice(0), b = orbit_twice(28);
+    auto out = b;
+    ntr::gx::blend(a, b, out, 1, 2);
+    for (int k = 0; k < 12; k++) CHECK(param(out, 0x17, 0, k) == param(out, 0x17, 1, k));
+}
+
+// The orbit scene, then a billboard at world point (3, 0, 8): a whole 4x3 load facing the view (no rotation) at
+// where the camera draws that point.
+std::vector<Entry> orbit_billboard(double yaw) {
+    auto s = orbit_scene(yaw);
+    const double r = yaw * 3.14159265358979323846 / 180, c = std::cos(r), n = std::sin(r);
+    // p R + t with R rows (c, 0, -n), (0, 1, 0), (n, 0, c), t = (-8n, 0, 10 - 8c); p = (3, 0, 8).
+    const double x = 3 * c + 8 * n - 8 * n, z = -3 * n + 8 * c + 10 - 8 * c;
+    const double m[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, x, 0, z};
+    std::vector<Entry> add;
+    for (double v : m) add.push_back({0x17, uint32_t(int32_t(std::lround(v * 4096)))});
+    s.insert(s.end() - 1, add.begin(), add.end());
+    return s;
+}
+
+void test_billboard_stays_in_the_world() {
+    // Halfway through the orbit, the billboard is where the blended camera draws its world point (not on the chord
+    // between its two places in the view).
+    const auto a = orbit_billboard(0), b = orbit_billboard(28);
+    auto out = b;
+    ntr::gx::blend(a, b, out, 1, 2);
+    const auto m = linear(out, 0x17, 0);
+    double t[3];
+    for (int k = 0; k < 3; k++) t[k] = int32_t(param(out, 0x17, 0, 9 + k)) / 4096.0;
+    const double want_x = 3 * m[0] + 8 * m[6] + t[0], want_z = 3 * m[2] + 8 * m[8] + t[2];
+    CHECK(near(int32_t(param(out, 0x17, 1, 9)) / 4096.0, want_x, 0.01));
+    CHECK(near(int32_t(param(out, 0x17, 1, 11)) / 4096.0, want_z, 0.01));
+}
+
 void test_identical_scenes() {
     const auto a = scene(0x1000, {{1, 0x1000}});
     auto out = a;
@@ -290,6 +337,8 @@ int main() {
     test_degenerate_falls_back();
     test_camera_turns();
     test_camera_orbit();
+    test_camera_copies();
+    test_billboard_stays_in_the_world();
     test_identical_scenes();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

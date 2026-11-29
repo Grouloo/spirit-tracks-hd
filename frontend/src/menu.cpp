@@ -13,7 +13,7 @@ constexpr uint32_t kShade = 0x55000000, kPanel = 0xF0181820, kRow = 0xFF2A2A34, 
                    kAccent = 0xFF8AB4FF, kWhite = 0xFFFFFFFF, kHint = 0xFF9090A0, kOff = 0xFF606068,
                    kEmpty = 0xFF121218;
 
-enum RowId { kScreen, kRenderer, kResolution, kTextures, kFixes, kInterp, kInterpRate, kPicture, kHdText, kSize, kWide, kFps, kFullscreen, kStick, kLanguage,
+enum RowId { kScreen, kRenderer, kResolution, kTextures, kFixes, kInterp, kInterpRate, kVsync, kPicture, kHdText, kSize, kWide, kFps, kFullscreen, kStick, kLanguage,
              kContinue, kQuit,
              kRowCount };
 constexpr int kScales[] = {2, 4, 6, 8};
@@ -64,6 +64,7 @@ Menu::Geometry Menu::geometry(const MenuState& s, float win_w, float win_h, floa
             if (free && kDisplayFps[i] == s.display_fps) chosen = i;
         r[kInterpRate] = {"Smooth 3D rate (Free)", {"Screen", "30", "45", "50", "55", "60", "75", "90", "120"}, chosen,
                           {free, free, free, free, free, free, free, free, free}, {}, {}};
+        r[kVsync] = {"VSync (Free)", {"Off", "On"}, free ? (s.vsync ? 1 : 0) : -1, {free, free}, {}, {}};
     }
     r[kPicture] = {"Picture", {"Sharp", "Smooth"}, s.smooth ? 1 : 0, {true, true}, {}, {}};
     r[kHdText] = {"HD text", {"Off", "On"}, s.hd_text ? 1 : 0, {true, true}, {}, {}};
@@ -152,6 +153,10 @@ MenuResult Menu::choose(int row, int choice, MenuState& s) {
         case kInterp:
             if (choice != 0 && !s.gpu) return MenuResult::None;
             s.interp = choice;
+            break;
+        case kVsync:
+            if (!s.gpu || s.interp != 2) return MenuResult::None;
+            s.vsync = choice == 1;
             break;
         case kInterpRate:
             if (!s.gpu || s.interp != 2) return MenuResult::None;
