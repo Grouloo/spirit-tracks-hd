@@ -209,9 +209,9 @@ void st_train_tick(NtrCpu* c) {
     const uint32_t in = ntr_rd32(c, A->input_ptr);
     if (in - 0x02000000u >= 0x400000u) return;
     const uint32_t pressed = ntr_rd16(c, in + 0x122);
-    constexpr uint32_t kA = 0x001, kB = 0x002, kX = 0x400;
+    constexpr uint32_t kA = 0x001, kB = 0x002, kY = 0x800;  // (the DS's: on an Xbox pad B, A and X)
     const int notch = int(ntr_rd32(c, g_train + kNotch));
-    const int want = std::clamp(notch + ((pressed & kA) ? 1 : 0) - ((pressed & kX) ? 1 : 0), 0, 3);
+    const int want = std::clamp(notch + ((pressed & kB) ? 1 : 0) - ((pressed & kY) ? 1 : 0), 0, 3);
     if (want != notch) ntr_wr32(c, g_train + kNotch, uint32_t(want));
-    if (pressed & kB) st::train::whistle = true;
+    if (pressed & kA) st::train::whistle = true;
 }

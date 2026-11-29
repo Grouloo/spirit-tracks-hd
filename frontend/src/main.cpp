@@ -964,11 +964,11 @@ private:
     int whistle_frame_ = -1;  // the whistle cord being pulled (train_touch): its frame, or -1
     bool train_ls_ = false;   // the left stick's click, last frame
 
-    // The train's gamepad controls (st_train.hpp) that are touches: B or the left stick's click pulls the whistle cord
+    // The train's gamepad controls (st_train.hpp) that are touches: A or the left stick's click pulls the whistle cord
     // (the top right of the touch screen, pulled down over half a second), and the right stick touches the picture
     // where it points (Link and the view turn that way, and back when it is let go). A finger on the screen comes first.
     void train_touch(bool live, bool& touching, int& tx, int& ty) {
-        const bool ls = live && st::train::ls_held.load();  // (a scripted run: B only, from the script)
+        const bool ls = live && st::train::ls_held.load();  // (a scripted run: A only, from the script)
         const bool pull = st::train::whistle.exchange(false) || (ls && !train_ls_);
         train_ls_ = ls;
         if (touching || !st::train::active.load()) {
