@@ -13,10 +13,11 @@ constexpr uint32_t kShade = 0x55000000, kPanel = 0xF0181820, kRow = 0xFF2A2A34, 
                    kAccent = 0xFF8AB4FF, kWhite = 0xFFFFFFFF, kHint = 0xFF9090A0, kOff = 0xFF606068,
                    kEmpty = 0xFF121218;
 
-enum RowId { kScreen, kRenderer, kResolution, kTextures, kFixes, kInterp, kPicture, kHdText, kSize, kWide, kFps, kFullscreen, kStick, kLanguage,
+enum RowId { kScreen, kRenderer, kResolution, kTextures, kFixes, kInterp, kInterpRate, kPicture, kHdText, kSize, kWide, kFps, kFullscreen, kStick, kLanguage,
              kContinue, kQuit,
              kRowCount };
 constexpr int kScales[] = {2, 4, 6, 8};
+constexpr int kDisplayFps[] = {0, 30, 45, 50, 55, 60, 75, 90, 120};  // the Smooth 3D rate row (0: the screen's)
 constexpr int kWideModes[] = {0, 3, 1, 2};  // the Widescreen row: 4:3 (off), 16:10, 16:9, 21:9
 constexpr int kUsaLanguages[] = {-1, 1, 2, 5};        // Auto (system locale), English, French, Spanish (BKIE)
 constexpr int kEurLanguages[] = {-1, 1, 2, 3, 4, 5};  // ...and German, Italian (BKIP)
@@ -55,7 +56,15 @@ Menu::Geometry Menu::geometry(const MenuState& s, float win_w, float win_h, floa
     r[kTextures] = {"3D textures (GPU)", {"Pixels", "Smooth", "Sharp"}, gl ? s.textures : 0, {true, gl, gl}, {}, {}};
     // (Seams: the GPU renderer's better polygons. Warp: textures the DS bends with the view, cut into a grid.)
     r[kFixes] = {"3D fixes", {"Off", "Seams", "Warp", "Both"}, s.gpu ? s.fixes : s.fixes & 2, {true, s.gpu, true, s.gpu}, {}, {}};
-    r[kInterp] = {"3D at 60 fps (GPU)", {"Off", "On"}, s.gpu && s.interp ? 1 : 0, {true, s.gpu}, {}, {}};
+    r[kInterp] = {"Smooth 3D (GPU)", {"Off", "60 fps", "Free"}, s.gpu ? s.interp : 0, {true, s.gpu, s.gpu}, {}, {}};
+    {
+        const bool free = s.gpu && s.interp == 2;
+        int chosen = -1;
+        for (int i = 0; i < 9; i++)
+            if (free && kDisplayFps[i] == s.display_fps) chosen = i;
+        r[kInterpRate] = {"Smooth 3D rate (Free)", {"Screen", "30", "45", "50", "55", "60", "75", "90", "120"}, chosen,
+                          {free, free, free, free, free, free, free, free, free}, {}, {}};
+    }
     r[kPicture] = {"Picture", {"Sharp", "Smooth"}, s.smooth ? 1 : 0, {true, true}, {}, {}};
     r[kHdText] = {"HD text", {"Off", "On"}, s.hd_text ? 1 : 0, {true, true}, {}, {}};
     r[kSize] = {"Picture size", {"Fit", "Stretch"}, s.stretch ? 1 : 0, {true, true}, {}, {}};
@@ -142,7 +151,11 @@ MenuResult Menu::choose(int row, int choice, MenuState& s) {
             break;
         case kInterp:
             if (choice != 0 && !s.gpu) return MenuResult::None;
-            s.interp = choice == 1;
+            s.interp = choice;
+            break;
+        case kInterpRate:
+            if (!s.gpu || s.interp != 2) return MenuResult::None;
+            s.display_fps = kDisplayFps[choice];
             break;
         case kPicture: s.smooth = choice == 1; break;
         case kHdText: s.hd_text = choice == 1; break;

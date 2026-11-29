@@ -348,7 +348,7 @@ void Streams::report(uint64_t frame) {
     if (check)
         log("gx-check: frame %llu: replayed %d scenes, %d differ from the real polygon list, %.2f ms per replay\n",
             (unsigned long long)frame, checked_, check_failed_, checked_ ? replay_ms_ / checked_ : 0.0);
-    if (interpolate && probe)
+    if ((interpolate || display_rate) && probe)
         log("gx-interp: frame %llu: interpolated %d scenes, %d not (%d camera cuts), %d matrices snapped, %.2f ms per "
             "replay\n",
             (unsigned long long)frame, interpolated_, not_interpolated_, cuts_, snapped_,

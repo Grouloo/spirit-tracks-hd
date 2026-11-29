@@ -252,7 +252,8 @@ struct Settings {
     int textures = 0;     // the 3D's textures with the GPU renderer: 0 the DS's pixels, 1 smooth, 2 sharp
     int fixes = 0;        // 3D fixes, bits: 1 fewer seams (GPU renderer's better polygons), 2 stable textures (no warp)
     bool hd_text = false; // render OBJ dialogue text with an embedded vector TrueType font
-    bool interp = false;  // the game's 30 fps 3D shown at 60 fps: a blended scene between two of its frames
+    int interp = 0;       // the game's 30 fps 3D blended between its frames: 0 off, 1 at 60 fps, 2 free (display_fps)
+    int display_fps = 0;  // with interp 2, the frames shown a second: 0 the screen's refresh rate
     int language = kLangAuto;  // DS firmware language: -1 auto (system locale), 0-5 explicit DS code
 };
 
@@ -279,7 +280,8 @@ Settings load_settings(const fs::path& p) {
         else if (k == "textures") s.textures = std::clamp(std::atoi(v.c_str()), 0, 2);
         else if (k == "fixes") s.fixes = std::clamp(std::atoi(v.c_str()), 0, 3);
         else if (k == "hd_text") s.hd_text = v == "1";
-        else if (k == "interp") s.interp = v == "1";
+        else if (k == "interp") s.interp = std::clamp(std::atoi(v.c_str()), 0, 2);
+        else if (k == "display_fps") s.display_fps = std::clamp(std::atoi(v.c_str()), 0, 240);
         else if (k == "language") {
             const int parsed = parse_language(v);
             if (parsed >= kLangAuto) s.language = parsed;
@@ -309,7 +311,8 @@ void save_settings(const fs::path& p, const Settings& s) {
     f << "textures=" << s.textures << "\n";
     f << "fixes=" << s.fixes << "\n";
     f << "hd_text=" << (s.hd_text ? 1 : 0) << "\n";
-    f << "interp=" << (s.interp ? 1 : 0) << "\n";
+    f << "interp=" << s.interp << "\n";
+    f << "display_fps=" << s.display_fps << "\n";
     f << "language=" << language_name(s.language) << "\n";
 }
 
@@ -328,7 +331,8 @@ ntr::VideoSettings video_for(const Settings& s) {
                           : s.textures == 2 ? ntr::TextureSmoothing::Sharp : ntr::TextureSmoothing::Off;
     v.better_polygons = (s.fixes & 1) != 0;  // (seams between polygons in upscaled 3D)
     v.stable_textures = (s.fixes & 2) != 0;  // (textures the DS bends with the view, smeared)
-    v.interpolate = s.gpu && s.interp;
+    v.interpolate = s.gpu && s.interp > 0;
+    v.display_rate = s.gpu && s.interp == 2;
     return v;
 }
 
@@ -413,6 +417,7 @@ struct Shared {
     std::atomic<bool> touching{false};
     std::atomic<int> touch_x{0}, touch_y{0};
     std::atomic<bool> fast_forward{false};
+    std::atomic<int> display_hz{60};  // the window's screen's refresh rate (main thread)
     std::atomic<bool> blow{false};  // the player's "blow into the mic" input is held
     std::atomic<bool> blow_sample{false};
     std::atomic<bool> stick_on{false};       // the analog stick moves Link (st_stick.hpp)
@@ -520,7 +525,9 @@ public:
             std::memcpy(s_.frame.data() + kW * kH, frame.bottom, sizeof(uint32_t) * kW * kH);
             s_.frame_new = true;
         }
-        if (gl_ && !s_.paused.load()) draw(frame);  // (in the background the window may be gone)
+        // (Smooth 3D, free: pace() shows the frames, on a clock of their own.)
+        free_ = gl_ && rt_->video().display_rate;
+        if (gl_ && !s_.paused.load() && !free_) draw(frame);  // (in the background the window may be gone)
 
         // Input for the next frame: the player's, plus any script steps active then.
         // (A scripted run takes only the script's input, so it does the same thing whatever happens in the window.)
@@ -763,10 +770,14 @@ private:
         // While engine A changes screens every frame, each screen shows engine A's own (wide) picture from the frame
         // it was last there, kept by the presenter, and both screens are wide.
         const int extra = view.wide ? frame.wide_extra : 0;  // (0 until the renderer has made the change)
-        const bool moved = last_wide_layer_ >= 0 && frame.wide_layer != last_wide_layer_;
-        last_wide_layer_ = frame.wide_layer;
-        dual_run_ = moved ? std::min(dual_run_ + 1, 1000) : 0;
-        dual_still_ = moved ? 0 : std::min(dual_still_ + 1, 1000);
+        const bool new_frame = frames_ != drawn_frame_;  // (smooth 3D, free: a frame may be drawn more than once)
+        drawn_frame_ = frames_;
+        const bool moved = new_frame && last_wide_layer_ >= 0 && frame.wide_layer != last_wide_layer_;
+        if (new_frame) {
+            last_wide_layer_ = frame.wide_layer;
+            dual_run_ = moved ? std::min(dual_run_ + 1, 1000) : 0;
+            dual_still_ = moved ? 0 : std::min(dual_still_ + 1, 1000);
+        }
         dual_3d_ = extra > 0 && frame.gl_texture && (dual_run_ >= 4 || (dual_3d_ && dual_still_ < 3));
         st::set_dual_screen_3d(dual_3d_);
         ffcc_join_screens = dual_3d_ ? 1 : 0;  // (closes the gap the game leaves between the two halves: third_party)
@@ -913,6 +924,7 @@ private:
             ms.compute = view.compute;
             ms.hd_text = view.hd_text;
             ms.interp = view.interp;
+            ms.display_fps = view.display_fps;
             ms.language = view.language;
             ms.europe = s_.europe;
             const int layer = view.layout == Layout::Top ? 0 : 1;  // the screen the player looks at
@@ -934,7 +946,9 @@ private:
         perf_hint_.start(int64_t(kFrameSeconds * 1e9));
         if (work_start_.time_since_epoch().count() != 0 && !s_.paused.load() && !s_.fast_forward.load())
             perf_hint_.report(std::chrono::duration_cast<std::chrono::nanoseconds>(now - work_start_).count());
+        const bool show = free_ && !s_.paused.load();
         if (unpaced_ || s_.fast_forward.load()) {
+            if (show) draw(last_);
             next_ = now;
             work_start_ = clock::now();
             return;
@@ -942,9 +956,46 @@ private:
         const auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(kFrameSeconds));
         if (next_.time_since_epoch().count() == 0 || now - next_ > std::chrono::milliseconds(100)) next_ = now;
         next_ += period;
+        if (show) present_until(next_, next_ - period);
         if (next_ > now) SDL_DelayPrecise(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(next_ - now).count()));
         work_start_ = clock::now();
     }
+
+    // Smooth 3D, free: frames shown on a clock of their own (the chosen rate, or the screen's), whatever the DS's
+    // 59.83 Hz. One at `t` between this emulated frame (`shown`, when it would be on screen) and the next shows the
+    // game's 3D blended to that moment (Runtime::render_between); below 60 fps some emulated frames are never shown.
+    void present_until(std::chrono::steady_clock::time_point end, std::chrono::steady_clock::time_point shown) {
+        using clock = std::chrono::steady_clock;
+        int fps;
+        {
+            std::lock_guard<std::mutex> lock(s_.view_mutex);
+            fps = s_.view.display_fps;
+        }
+        const double hz = fps > 0 ? double(fps) : double(std::max(30, s_.display_hz.load()));
+        const auto step = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / hz));
+        const auto now = clock::now();
+        if (present_at_.time_since_epoch().count() == 0 || now - present_at_ > std::chrono::milliseconds(100) ||
+            present_at_ - now > std::chrono::seconds(1))
+            present_at_ = now;
+        const double period = kFrameSeconds;
+        while (present_at_ < end) {
+            const auto t = clock::now();
+            if (present_at_ > t)
+                SDL_DelayPrecise(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(present_at_ - t).count()));
+            const double x = std::chrono::duration<double>(present_at_ - shown).count() / period;
+            const unsigned tex = rt_->render_between(std::clamp(x, 0.0, 0.999));
+            if (tex) {
+                ntr::Frame f = last_;
+                f.gl_texture = tex;
+                draw(f);
+            } else {
+                draw(last_);
+            }
+            present_at_ += step;
+        }
+    }
+    bool free_ = false;  // smooth 3D, free: pace() shows the frames
+    std::chrono::steady_clock::time_point present_at_{};  // when the next frame is shown
 
     st::PerfHint perf_hint_;
     std::chrono::steady_clock::time_point work_start_{};  // when this frame's work began (the end of the last wait)
@@ -963,6 +1014,7 @@ private:
     std::vector<uint8_t> load_hd_text_;
     int whistle_frame_ = -1;  // the whistle cord being pulled (train_touch): its frame, or -1
     bool train_ls_ = false;   // the left stick's click, last frame
+    uint64_t drawn_frame_ = 0;  // the emulated frame draw() last showed
 
     // The train's gamepad controls (st_train.hpp) that are touches: A or the left stick's click pulls the whistle cord
     // (the top right of the touch screen, pulled down over half a second), and the right stick touches the picture
@@ -1295,8 +1347,9 @@ int main(int argc, char** argv) {
     fs::path rom_path, save_path, data_dir, script_path, module_path = st::default_module_path();
     uint64_t exit_after = 0;
     bool fullscreen_arg = false, unpaced = false, read_only_save = false, continue_arg = false, wide_arg = false, wide21_arg = false, wide1610_arg = false;
-    bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, gx_probe_arg = false, setup_arg = false;
+    bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, interp_free_arg = false, gx_probe_arg = false, setup_arg = false;
     uint64_t gx_dump_arg = 0;
+    int display_fps_arg = -1;
     std::string renderer_arg, textures_arg;
     int scale_arg = 0, fixes_arg = -1, language_arg = -2;
     for (int i = 1; i < argc; i++) {
@@ -1321,6 +1374,8 @@ int main(int argc, char** argv) {
         else if (a == "--fixes" && has) fixes_arg = std::atoi(argv[++i]);
         else if (a == "--hd-text") hd_text_arg = true;
         else if (a == "--interp") interp_arg = true;
+        else if (a == "--interp-free") interp_free_arg = true;  // (shown at --display-fps, or the screen's rate)
+        else if (a == "--display-fps" && has) display_fps_arg = std::atoi(argv[++i]);
         else if (a == "--gx-probe") gx_probe_arg = true;  // (with --interp: how many scenes are blended, per second)
         else if (a == "--gx-dump" && has) gx_dump_arg = std::strtoull(argv[++i], nullptr, 10);  // (gx_scene.txt)
         else if (a == "--setup") setup_arg = true;  // (PC: build the game again from the kept ROM, or a new one)
@@ -1434,7 +1489,9 @@ int main(int argc, char** argv) {
     else if (textures_arg == "sharp") settings.textures = 2;
     if (fixes_arg >= 0 && fixes_arg <= 3) settings.fixes = fixes_arg;
     if (hd_text_arg) settings.hd_text = true;
-    if (interp_arg) settings.interp = true;
+    if (interp_arg) settings.interp = 1;
+    if (interp_free_arg) settings.interp = 2;
+    if (display_fps_arg >= 0) settings.display_fps = std::min(display_fps_arg, 240);
     if (language_arg >= kLangAuto) settings.language = language_arg;
     if (renderer_arg == "gpu" || renderer_arg == "compute") settings.gpu = settings.compute = true;
     else if (renderer_arg == "opengl") settings.gpu = true, settings.compute = false;
@@ -1582,6 +1639,7 @@ int main(int argc, char** argv) {
         ms.compute = settings.compute;
         ms.hd_text = settings.hd_text;
         ms.interp = settings.interp;
+        ms.display_fps = settings.display_fps;
         ms.language = settings.language;
         ms.europe = is_europe;
         return ms;
@@ -1602,6 +1660,7 @@ int main(int argc, char** argv) {
         settings.textures = ms.textures;
         settings.fixes = ms.fixes;
         settings.interp = ms.interp;
+        settings.display_fps = ms.display_fps;
         settings.compute = ms.compute;
         settings.language = ms.language;
         if (ms.hd_text != settings.hd_text) {
@@ -1742,6 +1801,8 @@ int main(int argc, char** argv) {
             shared.stick_x = int(std::clamp(sx, -1.0f, 1.0f) * 1000.0f);
             shared.stick_y = int(std::clamp(sy, -1.0f, 1.0f) * 1000.0f);
         }
+        if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)))
+            if (mode->refresh_rate > 1.0f) shared.display_hz = int(std::lround(mode->refresh_rate));
         // The train's controls (st_train.hpp): the right stick and the left stick's click.
         {
             const bool on = pad && !menu_open;

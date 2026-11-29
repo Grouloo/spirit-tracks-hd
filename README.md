@@ -221,7 +221,8 @@ Tab/F2 switch screens, F3 sharp/smooth, F4 FPS counter, F11 fullscreen, F12 scre
 Gamepads work too (the menu can make the left stick an analog stick). On the train (Europe, revision 0): B / Y (A / X on an
 Xbox pad) move the gear lever a notch up / down, A (Xbox B) or the left stick's click blows the whistle, and the right
 stick looks around.
-The menu's "3D at 60 fps (GPU)" shows the game's 30 fps 3D at 60 (blended scenes, one frame of latency).
+The menu's "Smooth 3D (GPU)" shows the game's 30 fps 3D at 60 (blended scenes, one frame of latency), or "Free":
+at the rate chosen below it (30 to 120 frames a second, or the screen's refresh rate), each frame blended to its moment.
 
 **Android:** touch is the stylus. The small buttons are the menu (≡), TOP (the top screen), ⟳ (portrait), MAP (the
 minimap), MIC, BLOW and LID. The menu has the renderer, widescreen, HD text, save states, the analog stick and
