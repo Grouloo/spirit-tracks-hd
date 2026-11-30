@@ -46,10 +46,20 @@ void fiber_destroy(Fiber* f) {
 
 }  // namespace ntr
 
-#elif defined(__ANDROID__) && defined(__aarch64__)
-// Android's C library has no makecontext/swapcontext: a small context switch of our own. A suspended fiber's stack
+#elif defined(__aarch64__) && (defined(__ANDROID__) || defined(__APPLE__))
+// Android's C library has no makecontext/swapcontext (and macOS's are deprecated): a small context switch of our own. A suspended fiber's stack
 // holds its callee-saved registers (AAPCS64: x19-x30, d8-d15); its stack pointer is all a Fiber keeps.
 #include <cstdint>
+
+#ifdef __APPLE__  // (Mach-O: C symbols take a leading underscore; no .type / .size)
+#define NTR_SYM(n) "_" #n
+#define NTR_TYPE(n) ""
+#define NTR_SIZE(n) ""
+#else
+#define NTR_SYM(n) #n
+#define NTR_TYPE(n) ".type " #n ", %function\n"
+#define NTR_SIZE(n) ".size " #n ", .-" #n "\n"
+#endif
 
 extern "C" void ntr_fiber_swap(void** save_sp, void* new_sp);
 extern "C" void ntr_fiber_start();
@@ -57,9 +67,10 @@ extern "C" void ntr_fiber_run(void* fiber);
 
 __asm__(
     ".text\n"
-    ".global ntr_fiber_swap\n"
-    ".type ntr_fiber_swap, %function\n"
-    "ntr_fiber_swap:\n"
+    ".p2align 2\n"
+    ".global " NTR_SYM(ntr_fiber_swap) "\n"
+    NTR_TYPE(ntr_fiber_swap)
+    NTR_SYM(ntr_fiber_swap) ":\n"
     "  sub sp, sp, #160\n"
     "  stp x19, x20, [sp, #0]\n"
     "  stp x21, x22, [sp, #16]\n"
@@ -86,15 +97,15 @@ __asm__(
     "  ldp d14, d15, [sp, #144]\n"
     "  add sp, sp, #160\n"
     "  ret\n"
-    ".size ntr_fiber_swap, .-ntr_fiber_swap\n"
+    NTR_SIZE(ntr_fiber_swap)
     // A new fiber's first switch "returns" here with its Fiber in x19.
-    ".global ntr_fiber_start\n"
-    ".type ntr_fiber_start, %function\n"
-    "ntr_fiber_start:\n"
+    ".global " NTR_SYM(ntr_fiber_start) "\n"
+    NTR_TYPE(ntr_fiber_start)
+    NTR_SYM(ntr_fiber_start) ":\n"
     "  mov x0, x19\n"
-    "  bl ntr_fiber_run\n"
+    "  bl " NTR_SYM(ntr_fiber_run) "\n"
     "  brk #0\n"
-    ".size ntr_fiber_start, .-ntr_fiber_start\n");
+    NTR_SIZE(ntr_fiber_start));
 
 namespace ntr {
 
