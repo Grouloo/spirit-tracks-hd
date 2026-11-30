@@ -74,6 +74,12 @@ public:
     };
     void set_view(const View& v);
 
+    // Smooth cuts: when the camera jumps to another shot of the same place (the train leaving a station: from the
+    // platform to behind the train), the view goes from the old shot to the game's camera over kCutFrames frames,
+    // turning about the points each looks at, instead of cutting. Not across a fade to somewhere else.
+    bool smooth_cuts = false;
+    static constexpr int kCutFrames = 42;  // 0.7 s
+
 private:
     static void command_hook(void* self, uint8_t op, uint32_t param);
     static void oam_hook(void* self, int engine, uint16_t* oam);
@@ -93,6 +99,9 @@ private:
     void replay(const Scene& scene, const std::vector<Entry>& entries);
     void restore_real();
     std::vector<Entry> viewed(const std::vector<Entry>& e);  // `e` seen from view_ (as it is when off)
+    bool view_active() const { return view_.on() || cut_.on; }
+    void check_cut(const Scene& prev, const Scene& scene);  // at a new scene: start a transition?
+    double cut_progress() const;                             // 0 to 1 of the transition at the frame being drawn
     void replay_viewed(const Scene& scene) { replay(scene, viewed(scene.entries)); }
 
     melonDS::GPU3D& g_;
@@ -131,6 +140,15 @@ private:
     std::FILE* trace_ = nullptr;
     View view_;
     double view_depth_ = 0;  // the depth turned about (set when the view is turned on)
+    struct Cut {
+        bool on = false;
+        uint64_t start = 0;  // the VBlank it began
+        Camera from;         // the shot it leaves
+        double from_depth = 0, to_depth = 0;
+        Camera last;         // the camera it showed last (where a transition that starts during one begins)
+        double last_depth = 0;
+    } cut_;
+    double between_x_ = 0;  // (render_between: x of the frame being drawn)
     std::vector<double> trace_out_;  // where the last blended frame drew each draw of its scene (trace_blend)
     uint64_t trace_out_vblank_ = 0;  // that scene's VBlank (0: none)
     uint64_t older_vblank_ = 0;      // the VBlank of the scene before the last one blended

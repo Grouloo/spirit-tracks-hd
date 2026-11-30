@@ -1025,7 +1025,8 @@ void apply_view(std::vector<Entry>& e, const double rot[3][3], const double move
 // Which chunks are the same object (chunk_pairs)
 
 std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, const std::vector<Entry>& b,
-                                                   const std::vector<Chunk>& ca, const std::vector<Chunk>& cb) {
+                                                   const std::vector<Chunk>& ca, const std::vector<Chunk>& cb,
+                                                   size_t* found, size_t* placed) {
     std::vector<std::pair<size_t, size_t>> order;
     if (same_opcodes(a, b) && ca.size() == cb.size()) {
         for (size_t i = 0; i < cb.size(); i++) order.push_back({i, i});
@@ -1093,14 +1094,121 @@ std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, 
     });
     std::vector<size_t> pair_of(cb.size(), SIZE_MAX);
     std::vector<bool> used(ca.size(), false);
+    size_t by_place = 0;
     for (const Candidate& c : cands)
-        if (!used[c.i] && pair_of[c.j] == SIZE_MAX) pair_of[c.j] = c.i, used[c.i] = true;
+        if (!used[c.i] && pair_of[c.j] == SIZE_MAX) pair_of[c.j] = c.i, used[c.i] = true, ++by_place;
+    if (found) *found = by_place;
+    if (placed) {
+        *placed = 0;
+        for (const Id& id : ib) *placed += id.placed;
+    }
     for (const auto& [i, j] : order)
         if (pair_of[j] == SIZE_MAX && !used[i] && ca[i].entries == cb[j].entries) pair_of[j] = i, used[i] = true;
     std::vector<std::pair<size_t, size_t>> out;
     for (size_t j = 0; j < cb.size(); j++)
         if (pair_of[j] != SIZE_MAX) out.push_back({pair_of[j], j});
     return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Cameras (transitions between shots)
+
+namespace {
+
+Mat3 to_mat3(const double m[3][3]) {
+    Mat3 r;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) r[size_t(i)][size_t(j)] = m[i][j];
+    return r;
+}
+
+}  // namespace
+
+bool scene_camera(const std::vector<Entry>& e, Camera& c) {
+    const size_t i = camera_load(e);
+    Affine m;
+    if (i == SIZE_MAX || i + size_t(entry_count(e[i].op)) > e.size() || !read_affine(e, i, m)) return false;
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 3; k++) c.r[r][k] = m.r[size_t(r)][size_t(k)];
+        c.t[r] = m.t[size_t(r)];
+    }
+    return true;
+}
+
+bool camera_cut(const std::vector<Entry>& a, const std::vector<Entry>& b) {
+    const size_t cam_a = camera_load(a), cam_b = camera_load(b);
+    return cam_a != SIZE_MAX && cam_b != SIZE_MAX && b[cam_b].op == a[cam_a].op &&
+           cam_b + entry_count(b[cam_b].op) <= b.size() && cam_a + entry_count(a[cam_a].op) <= a.size() &&
+           jumped(a, cam_a, b, cam_b);
+}
+
+double same_place(const std::vector<Entry>& a, const std::vector<Entry>& b) {
+    const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
+    size_t found = 0, placed = 0;
+    chunk_pairs(a, b, ca, cb, &found, &placed);
+    return placed ? double(found) / double(placed) : 0.0;
+}
+
+Camera camera_between(const Camera& a, double depth_a, const Camera& b, double depth_b, double s) {
+    const Mat3 ra = to_mat3(a.r), rb = to_mat3(b.r);
+    Mat3 ia, ib, qa, qb;
+    if (!invert(ra, ia) || !invert(rb, ib) || !rotation_of(ra, qa) || !rotation_of(rb, qb) || det(qa) < 0 || det(qb) < 0)
+        return s < 0.5 ? a : b;
+    // The points looked at: the eye, plus depth along the view's z axis, back in the world.
+    const std::array<double, 3> ea = vec_mul({-a.t[0], -a.t[1], -a.t[2]}, ia), eb = vec_mul({-b.t[0], -b.t[1], -b.t[2]}, ib);
+    const std::array<double, 3> fa = vec_mul({0, 0, 1}, ia), fb = vec_mul({0, 0, 1}, ib);
+    std::array<double, 3> p;
+    for (size_t k = 0; k < 3; k++) {
+        const double pa = ea[k] + depth_a * fa[k], pb = eb[k] + depth_b * fb[k];
+        p[k] = pa + (pb - pa) * s;
+    }
+    const double depth = depth_a + (depth_b - depth_a) * s;
+    // The rotation along the shortest arc, the rest (scale) linearly.
+    Quat pa = to_quat(qa), pb = to_quat(qb);
+    double dot = pa[0] * pb[0] + pa[1] * pb[1] + pa[2] * pb[2] + pa[3] * pb[3];
+    if (dot < 0) {
+        for (double& v : pb) v = -v;
+        dot = -dot;
+    }
+    Quat q;
+    if (dot > 0.9999) {
+        for (size_t i = 0; i < 4; i++) q[i] = pa[i] + (pb[i] - pa[i]) * s;
+    } else {
+        const double half = std::acos(std::min(1.0, dot)), sn = std::sin(half);
+        for (size_t i = 0; i < 4; i++) q[i] = pa[i] * std::sin((1 - s) * half) / sn + pb[i] * std::sin(s * half) / sn;
+    }
+    const double len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (double& v : q) v /= len;
+    const Mat3 sa = mul(ra, transpose(qa)), sb = mul(rb, transpose(qb));
+    Mat3 st{};
+    for (size_t i = 0; i < 3; i++)
+        for (size_t j = 0; j < 3; j++) st[i][j] = sa[i][j] + (sb[i][j] - sa[i][j]) * s;
+    const Mat3 r = mul(st, from_quat(q));
+    // The point looked at drawn straight ahead at its depth: p r + t = (0, 0, depth).
+    const std::array<double, 3> pr = vec_mul(p, r);
+    Camera c;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) c.r[i][j] = r[size_t(i)][size_t(j)];
+    c.t[0] = -pr[0], c.t[1] = -pr[1], c.t[2] = depth - pr[2];
+    return c;
+}
+
+void view_from(const Camera& game, const Camera& want, double rot[3][3], double move[3]) {
+    Mat3 gi;
+    if (!invert(to_mat3(game.r), gi)) {
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) rot[i][j] = i == j;
+            move[i] = 0;
+        }
+        return;
+    }
+    // p game rot + move = p want: rot = game.r^-1 want.r, move = want.t - game.t rot.
+    const Mat3 r = mul(gi, to_mat3(want.r));
+    const std::array<double, 3> gt = vec_mul({game.t[0], game.t[1], game.t[2]}, r);
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) rot[i][j] = r[size_t(i)][size_t(j)];
+        move[i] = want.t[i] - gt[size_t(i)];
+    }
 }
 
 }  // namespace ntr::gx

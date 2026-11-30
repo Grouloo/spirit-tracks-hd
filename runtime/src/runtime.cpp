@@ -1072,6 +1072,16 @@ void RuntimeImpl::set_view_offset(double yaw, double pitch, double x, double y, 
     gx_->set_view({yaw, pitch, x, y, dolly});
 }
 
+void RuntimeImpl::set_smooth_cuts(bool on) {
+    if (!gx_) {
+        if (!on) return;
+        gx_ = std::make_unique<gx::Streams>(nds->GPU.GPU3D);
+        gx_->interpolate = video_.interpolate && !video_.display_rate && !options.gx_check;
+        gx_->display_rate = video_.display_rate && !options.gx_check;
+    }
+    gx_->smooth_cuts = on;
+}
+
 unsigned RuntimeImpl::render_between(double x) {
     if (!gx_ || !gx_->display_rate) return 0;
     auto* gl = dynamic_cast<melonDS::GLRenderer*>(&nds->GetRenderer());

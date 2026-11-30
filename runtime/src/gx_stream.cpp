@@ -166,7 +166,8 @@ void Streams::trace_sprites(const char* what, const uint16_t* old, const uint16_
 }
 
 void Streams::on_command(uint8_t op, uint32_t param) {
-    if (current_.entries.empty() && (check || interpolate || display_rate || view_.on())) save_state(g_, current_.start);
+    if (current_.entries.empty() && (check || interpolate || display_rate || view_.on() || smooth_cuts))
+        save_state(g_, current_.start);
     current_.entries.push_back({op, param});
     if (op != 0x50) return;
     // (The flush itself has not run yet; everything before it has.)
@@ -203,7 +204,7 @@ void Streams::on_vblank(bool flushed) {
     }
     if (done_.empty()) {
         // A view of our own: the scene on screen, seen from it, this frame too.
-        if (view_.on() && !display_rate && have_prev_ && prev_flushed_ && !flushed && !prev_.start.empty()) replay_viewed(prev_);
+        if (view_active() && !display_rate && have_prev_ && prev_flushed_ && !flushed && !prev_.start.empty()) replay_viewed(prev_);
         return;
     }
     Scene scene = std::move(done_.back());
@@ -220,6 +221,29 @@ void Streams::on_vblank(bool flushed) {
         std::memcpy(prev_.oam.data(), g_.GPU.OAM, sizeof prev_.oam);
         prev_.has_oam = true;
     }
+    if (have_prev_ && flushed && smooth_cuts) check_cut(prev_, scene);
+    // Debugging: ST_FAKE_CUT=<VBlank> starts a transition there, from the game's view turned 70 degrees about what it
+    // looks at (and tilted 20) to the game's own: the path a real cut takes.
+    static const unsigned long long fake_cut = std::getenv("ST_FAKE_CUT") ? std::strtoull(std::getenv("ST_FAKE_CUT"), nullptr, 10) : 0;
+    if (fake_cut && have_prev_ && flushed && smooth_cuts && vblanks_ >= fake_cut && !cut_.on && cut_.start < fake_cut) {
+        Camera game;
+        if (scene_camera(prev_.entries, game)) {
+            double depth = middle_depth_of(prev_.entries);
+            if (std::isnan(depth)) depth = -12;
+            const View saved = view_;
+            const double saved_depth = view_depth_;
+            view_ = {70, 20, 0, 0, 0};
+            view_depth_ = depth;
+            std::vector<Entry> turned = viewed(prev_.entries);
+            view_ = saved, view_depth_ = saved_depth;
+            Camera from;
+            if (scene_camera(turned, from)) {
+                cut_ = {};
+                cut_.on = true, cut_.start = vblanks_, cut_.from = from, cut_.from_depth = depth, cut_.to_depth = depth;
+                log("gx: fake camera cut at VBlank %llu\n", (unsigned long long)vblanks_);
+            }
+        }
+    }
     if (have_prev_) {
         if (probe) add_probe(prev_, scene);
         if (dump_at_vblank && scene.vblank >= dump_at_vblank) {
@@ -228,7 +252,7 @@ void Streams::on_vblank(bool flushed) {
         }
         if (flushed && check && !scene.start.empty()) check_replay(scene);
         else if (flushed && interpolate && !scene.start.empty()) interpolate_scene(prev_, scene);
-        else if (flushed && view_.on() && !display_rate && !scene.start.empty()) replay_viewed(scene);
+        else if (flushed && view_active() && !display_rate && !scene.start.empty()) replay_viewed(scene);
     }
     if (want_older()) {
         oldest_ = std::move(older_);
@@ -319,7 +343,7 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
                      prev.swap != scene.swap ? "the other screen's scene" : gap < 2 ? "one frame after the last" : "a long gap",
                      gap);
     if (gap < 2 || gap > 4 || prev.swap != scene.swap) {
-        if (view_.on()) replay_viewed(scene);
+        if (view_active()) replay_viewed(scene);
         ++not_interpolated_;
         return;
     }
@@ -350,6 +374,7 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
     cuts_ += b.cut;
     snapped_ += int(b.snapped);
     if (b.blended == 0) {
+        if (view_active()) replay_viewed(scene);
         ++not_interpolated_;
         return;
     }
@@ -367,6 +392,7 @@ uint32_t Streams::render_between(double x, const std::function<uint32_t()>& rend
     // The render list is the latest scene until the next flush (the game builds the next one in the other bank).
     if (!have_prev_ || !prev_flushed_ || restore_pending_) return 0;
     const bool identical = g_.RenderFrameIdentical;
+    between_x_ = std::clamp(x, 0.0, 1.0);
     const double since = double(vblanks_ - prev_.vblank) + std::clamp(x, 0.0, 1.0);
     const int gap = have_older_ ? int(prev_.vblank - older_.vblank) : 0;
     uint32_t out = 0;
@@ -404,7 +430,7 @@ uint32_t Streams::render_between(double x, const std::function<uint32_t()>& rend
     }
     // Nothing to blend (a cut, a long gap, or the scene fully shown): the latest scene as it is. From the frame after
     // it arrived, that is what the emulated frame shows (the DS composites the 3D rendered during the frame before).
-    if (view_.on() && !prev_.start.empty()) {  // (from a view of our own: replayed)
+    if (view_active() && !prev_.start.empty()) {  // (from a view of our own: replayed)
         replay_viewed(prev_);
         out = render();
         restore_real();
@@ -434,8 +460,58 @@ void Streams::set_view(const View& v) {
     view_ = v;
 }
 
+void Streams::check_cut(const Scene& prev, const Scene& scene) {
+    if (prev.swap != scene.swap || !camera_cut(prev.entries, scene.entries)) return;
+    const double place = same_place(prev.entries, scene.entries);
+    Camera from, to;
+    if (place < 0.25 || !scene_camera(prev.entries, from) || !scene_camera(scene.entries, to)) {
+        if (tracing())
+            std::fprintf(trace_, "vb %llu: camera cut, not smoothed (%.0f%% of the objects in the same place)\n",
+                         (unsigned long long)vblanks_, place * 100);
+        log("gx: camera cut at VBlank %llu, not smoothed (%.0f%% of the objects in the same place)\n",
+            (unsigned long long)vblanks_, place * 100);
+        cut_.on = false;
+        return;
+    }
+    double from_depth = middle_depth_of(prev.entries), to_depth = middle_depth_of(scene.entries);
+    if (std::isnan(from_depth)) from_depth = -12;
+    if (std::isnan(to_depth)) to_depth = from_depth;
+    // (A cut during a transition: from where that one is now.)
+    if (cut_.on) from = cut_.last, from_depth = cut_.last_depth;
+    cut_.on = true;
+    cut_.start = vblanks_;
+    cut_.from = from;
+    cut_.from_depth = from_depth;
+    cut_.to_depth = to_depth;
+    log("gx: camera cut at VBlank %llu smoothed (%.0f%% of the objects in the same place)\n",
+        (unsigned long long)vblanks_, place * 100);
+    if (tracing())
+        std::fprintf(trace_, "vb %llu: camera cut smoothed (%.0f%% of the objects in the same place)\n",
+                     (unsigned long long)vblanks_, place * 100);
+}
+
+double Streams::cut_progress() const {
+    const double f = double(vblanks_ - cut_.start) + (display_rate ? between_x_ : 0.0);
+    return std::clamp(f / kCutFrames, 0.0, 1.0);
+}
+
 std::vector<Entry> Streams::viewed(const std::vector<Entry>& e) {
     std::vector<Entry> out = e;
+    if (cut_.on) {
+        const double s = cut_progress();
+        Camera game;
+        if (s >= 1 || !scene_camera(e, game)) {
+            cut_.on = false;
+        } else {
+            const double ease = s * s * (3 - 2 * s);  // (smoothstep: starts and ends gently)
+            const Camera want = camera_between(cut_.from, cut_.from_depth, game, cut_.to_depth, ease);
+            cut_.last = want;
+            cut_.last_depth = cut_.from_depth + (cut_.to_depth - cut_.from_depth) * ease;
+            double rot[3][3], move[3];
+            view_from(game, want, rot, move);
+            apply_view(out, rot, move);
+        }
+    }
     if (!view_.on()) return out;
     const double k = 3.14159265358979323846 / 180;
     const double cy = std::cos(view_.yaw * k), sy = std::sin(view_.yaw * k);

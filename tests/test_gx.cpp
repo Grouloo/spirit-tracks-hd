@@ -445,6 +445,30 @@ void test_apply_view() {
     CHECK(param(s, 0x1C, 0) == 0x1000);              // what is multiplied onto it is the game's
 }
 
+void test_cut_transition() {
+    // A cut from behind the target to 90 degrees round it: halfway through the transition the camera is 45 degrees
+    // round, the target still straight ahead 10 units away; the view that makes the game's camera into it does so.
+    const auto a = orbit_scene(0), b = orbit_scene(90);
+    CHECK(ntr::gx::camera_cut(a, b));
+    ntr::gx::Camera ca, cb;
+    CHECK(ntr::gx::scene_camera(a, ca) && ntr::gx::scene_camera(b, cb));
+    const ntr::gx::Camera mid = ntr::gx::camera_between(ca, 10, cb, 10, 0.5);
+    CHECK(near(mid.r[0][0], std::cos(45 * 3.14159265358979323846 / 180), 0.01));
+    const double x = 8 * mid.r[2][0] + mid.t[0], z = 8 * mid.r[2][2] + mid.t[2];
+    CHECK(near(x, 0, 0.01));
+    CHECK(near(z, 10, 0.01));
+    double rot[3][3], move[3];
+    ntr::gx::view_from(cb, mid, rot, move);
+    auto v = b;
+    ntr::gx::apply_view(v, rot, move);
+    ntr::gx::Camera got;
+    CHECK(ntr::gx::scene_camera(v, got));
+    CHECK(near(got.r[0][0], mid.r[0][0], 0.001));
+    CHECK(near(got.t[2], mid.t[2], 0.001));
+    // The same place: the target is found again where it was.
+    CHECK(ntr::gx::same_place(a, b) > 0.5);
+}
+
 void test_identical_scenes() {
     const auto a = scene(0x1000, {{1, 0x1000}});
     auto out = a;
@@ -477,6 +501,7 @@ int main() {
     test_camera_copy_not_aligned();
     test_billboard_stays_in_the_world();
     test_apply_view();
+    test_cut_transition();
     test_identical_scenes();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

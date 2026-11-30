@@ -53,8 +53,28 @@ std::vector<std::pair<size_t, size_t>> matched_chunks(const std::vector<Chunk>& 
 // nearest first (a forest: the game hands each slot to another tree every scene as Link walks, and the trees, which
 // stand still, are found again wherever they were drawn); the rest keep the pairing by order (matched_chunks, or the
 // same index for the same opcodes). As pairs (a's chunk, b's chunk), in b's order.
+// With `found` / `placed`: how many of b's chunks were found again by place, of how many with a place.
 std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, const std::vector<Entry>& b,
-                                                   const std::vector<Chunk>& ca, const std::vector<Chunk>& cb);
+                                                   const std::vector<Chunk>& ca, const std::vector<Chunk>& cb,
+                                                   size_t* found = nullptr, size_t* placed = nullptr);
+
+// A camera as the DS loads it: a point p is drawn at p r + t.
+struct Camera {
+    double r[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    double t[3] = {0, 0, 0};
+};
+// The scene's camera (its first whole load in a position mode). False when it has none.
+bool scene_camera(const std::vector<Entry>& e, Camera& c);
+// Whether the camera jumped from `a` to `b` (a cut: blend does not blend across it).
+bool camera_cut(const std::vector<Entry>& a, const std::vector<Entry>& b);
+// The share of b's objects (chunks with a place) found again where they were in `a`, in the world (0 to 1): high when
+// a cut stays in the same place, about 0 across a fade to somewhere else.
+double same_place(const std::vector<Entry>& a, const std::vector<Entry>& b);
+// A camera `s` (0 to 1) of the way from `a` to `b`, each turning about the point it looks at (straight ahead at view
+// depth `depth_a` / `depth_b`): the rotation along the shortest arc, the point looked at and its depth in straight lines.
+Camera camera_between(const Camera& a, double depth_a, const Camera& b, double depth_b, double s);
+// The view-space transform that makes `game` into `want` (for apply_view: p game rot + move = p want).
+void view_from(const Camera& game, const Camera& want, double rot[3][3], double move[3]);
 
 // Blends the matrix parameters of `out` (a copy of `b`) back towards `a` by (den - num) / den, where the two streams
 // match (the same opcodes, or aligned chunks). Object matrices (position mode) have their 3x3 part blended as a

@@ -183,6 +183,10 @@ public:
     // the point it looks at, then moved by x, y and `dolly` (units, in the view). All 0: the game's own view. The game
     // still decides what it draws (what its own camera does not see is missing) and reads the stylus with its own.
     virtual void set_view_offset(double yaw, double pitch, double x, double y, double dolly) = 0;
+
+    // Smooth cuts: a camera cut to another shot of the same place (the train leaving a station) becomes a camera move
+    // of 0.7 s from the old shot to the new one. Not across fades.
+    virtual void set_smooth_cuts(bool on) = 0;
 };
 
 // The microphone: while on, the DS's mic hears loud noise, as when the player blows into it or shouts (a button can

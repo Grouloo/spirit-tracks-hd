@@ -255,6 +255,7 @@ struct Settings {
     int interp = 0;       // the game's 30 fps 3D blended between its frames: 0 off, 1 at 60 fps, 2 free (display_fps)
     int display_fps = 0;  // with interp 2, the frames shown a second: 0 the screen's refresh rate
     bool vsync = true;    // with interp 2: each frame shown at the screen's refresh (no tearing)
+    bool smooth_cuts = true;  // a camera cut within the same place becomes a camera move (Runtime::set_smooth_cuts)
     int language = kLangAuto;  // DS firmware language: -1 auto (system locale), 0-5 explicit DS code
 };
 
@@ -284,6 +285,7 @@ Settings load_settings(const fs::path& p) {
         else if (k == "interp") s.interp = std::clamp(std::atoi(v.c_str()), 0, 2);
         else if (k == "display_fps") s.display_fps = std::clamp(std::atoi(v.c_str()), 0, 240);
         else if (k == "vsync") s.vsync = v != "0";
+        else if (k == "smooth_cuts") s.smooth_cuts = v != "0";
         else if (k == "language") {
             const int parsed = parse_language(v);
             if (parsed >= kLangAuto) s.language = parsed;
@@ -316,6 +318,7 @@ void save_settings(const fs::path& p, const Settings& s) {
     f << "interp=" << s.interp << "\n";
     f << "display_fps=" << s.display_fps << "\n";
     f << "vsync=" << (s.vsync ? 1 : 0) << "\n";
+    f << "smooth_cuts=" << (s.smooth_cuts ? 1 : 0) << "\n";
     f << "language=" << language_name(s.language) << "\n";
 }
 
@@ -601,6 +604,15 @@ public:
             if (c != camera_sent_) {
                 camera_sent_ = c;
                 rt_->set_view_offset(c[0], c[1], c[2], c[3], c[4]);
+            }
+            bool cuts;
+            {
+                std::lock_guard<std::mutex> lock(s_.view_mutex);
+                cuts = s_.view.smooth_cuts;
+            }
+            if (cuts != smooth_cuts_sent_ || !smooth_cuts_known_) {
+                smooth_cuts_sent_ = cuts, smooth_cuts_known_ = true;
+                rt_->set_smooth_cuts(cuts);
             }
         }
         ntr::set_mic_blow(blow);
@@ -958,6 +970,7 @@ private:
             ms.interp = view.interp;
             ms.display_fps = view.display_fps;
             ms.vsync = view.vsync;
+            ms.smooth_cuts = view.smooth_cuts;
             ms.language = view.language;
             ms.europe = s_.europe;
             const int layer = view.layout == Layout::Top ? 0 : 1;  // the screen the player looks at
@@ -1069,6 +1082,7 @@ private:
     ntr::Frame shown_{};       // Free: the frame last shown (its texture is valid until the next one is drawn)
     bool have_shown_ = false;
     std::array<double, 5> camera_sent_{};  // (the view of our own last given to the runtime)
+    bool smooth_cuts_sent_ = false, smooth_cuts_known_ = false;
     bool vsync_on_ = false;
     // Debugging: ST_PACE_TRACE=<file> logs every frame shown in Free mode (emulated frame, when its work began and when
     // the swap returned, its planned moment and the emulated frame's, x, blended, swap-paced; milliseconds) and each
@@ -1431,7 +1445,7 @@ int main(int argc, char** argv) {
     fs::path rom_path, save_path, data_dir, script_path, module_path = st::default_module_path();
     uint64_t exit_after = 0;
     bool fullscreen_arg = false, unpaced = false, read_only_save = false, continue_arg = false, wide_arg = false, wide21_arg = false, wide1610_arg = false;
-    bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, interp_free_arg = false, no_vsync_arg = false, gx_probe_arg = false, setup_arg = false;
+    bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, interp_free_arg = false, no_vsync_arg = false, no_smooth_cuts_arg = false, gx_probe_arg = false, setup_arg = false;
     uint64_t gx_dump_arg = 0;
     int display_fps_arg = -1;
     std::string renderer_arg, textures_arg;
@@ -1459,6 +1473,7 @@ int main(int argc, char** argv) {
         else if (a == "--hd-text") hd_text_arg = true;
         else if (a == "--interp") interp_arg = true;
         else if (a == "--no-vsync") no_vsync_arg = true;
+        else if (a == "--no-smooth-cuts") no_smooth_cuts_arg = true;
         else if (a == "--interp-free") interp_free_arg = true;  // (shown at --display-fps, or the screen's rate)
         else if (a == "--display-fps" && has) display_fps_arg = std::atoi(argv[++i]);
         else if (a == "--gx-probe") gx_probe_arg = true;  // (with --interp: how many scenes are blended, per second)
@@ -1577,6 +1592,7 @@ int main(int argc, char** argv) {
     if (interp_arg) settings.interp = 1;
     if (interp_free_arg) settings.interp = 2;
     if (no_vsync_arg) settings.vsync = false;
+    if (no_smooth_cuts_arg) settings.smooth_cuts = false;
     if (display_fps_arg >= 0) settings.display_fps = std::min(display_fps_arg, 240);
     if (language_arg >= kLangAuto) settings.language = language_arg;
     if (renderer_arg == "gpu" || renderer_arg == "compute") settings.gpu = settings.compute = true;
@@ -1727,6 +1743,7 @@ int main(int argc, char** argv) {
         ms.interp = settings.interp;
         ms.display_fps = settings.display_fps;
         ms.vsync = settings.vsync;
+        ms.smooth_cuts = settings.smooth_cuts;
         ms.language = settings.language;
         ms.europe = is_europe;
         return ms;
@@ -1749,6 +1766,7 @@ int main(int argc, char** argv) {
         settings.interp = ms.interp;
         settings.display_fps = ms.display_fps;
         settings.vsync = ms.vsync;
+        settings.smooth_cuts = ms.smooth_cuts;
         settings.compute = ms.compute;
         settings.language = ms.language;
         if (ms.hd_text != settings.hd_text) {

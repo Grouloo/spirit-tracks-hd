@@ -188,8 +188,17 @@ is turned on), then a move. What is multiplied onto those matrices follows; what
 (identity loads) stays on the screen. Works at 60 fps, in Free mode (`render_between`) and without interpolation.
 PC keys on the numpad (README); scripts: `<frame> view yaw pitch x y dolly`. In Free mode a script's `shot` now takes
 the frame last shown. Limits: the game draws only what its own camera sees (turned far, the edges are empty: the
-clear colour) and reads the stylus with its own camera. The ground for the transitions between shots and the
-cinematic bars and depth of field that come next.
+clear colour) and reads the stylus with its own camera.
+
+Smooth cuts (`Runtime::set_smooth_cuts`, the menu's "Camera cuts", `smooth_cuts=` in settings.ini,
+`--no-smooth-cuts`): at a new scene whose camera jumped (`gx::camera_cut`, the test blend uses), if at least a quarter
+of its objects are found again where they were in the world (`gx::same_place`, by chunk_pairs), the view goes over 42
+frames (0.7 s, smoothstep) from the old shot to the game's camera as it is then (`gx::camera_between`: the rotation
+along the shortest arc, the point each looks at and its depth in straight lines), through the same replay as the view
+of our own (`gx::view_from`). A cut during a transition starts from where that one is. A fade to somewhere else (the
+opening after its loading: 0% in the same place) stays a cut; so do scenes with 3D on both screens. Checked with
+`ST_FAKE_CUT=<VBlank>` (debugging: a transition from the game's view turned 70 degrees and tilted 20, in Link's
+village, at 60 fps and Free); a real one (the train leaving a station) not yet.
 
 ## History
 

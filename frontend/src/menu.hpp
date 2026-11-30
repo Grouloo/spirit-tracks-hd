@@ -42,6 +42,7 @@ struct MenuState {
     int interp = 0;            // smooth 3D (GPU renderers), blended between the game's frames: 0 off, 1 60 fps, 2 free
     int display_fps = 0;       // with interp 2: frames shown a second (0: the screen's refresh rate)
     bool vsync = true;         // with interp 2: frames shown at the screen's refresh (no tearing)
+    bool smooth_cuts = true;   // a camera cut within the same place becomes a camera move (Runtime::set_smooth_cuts)
     int language = -1;         // DS firmware language: -1 auto (system locale), 1 EN, 2 FR, 3 DE, 4 IT, 5 ES
     bool europe = false;       // a BKIP (Europe) ROM: also carries German and Italian
 };

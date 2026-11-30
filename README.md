@@ -226,7 +226,8 @@ farther, 1 / 3 and - / + move it, 5 back to the game's view. (The game still dra
 the stylus still aims with the game's camera.)
 The menu's "Smooth 3D (GPU)" shows the game's 30 fps 3D at 60 (blended scenes, one frame of latency), or "Free":
 at the rate chosen below it (30 to 120 frames a second, or the screen's refresh rate), each frame blended to its moment,
-with VSync (on by default) against tearing.
+with VSync (on by default) against tearing. "Camera cuts: Smooth" (on by default) turns a cut to another shot of the
+same place (the train leaving a station) into a camera move of 0.7 s; fades to somewhere else stay cuts.
 
 **Android:** touch is the stylus. The small buttons are the menu (≡), TOP (the top screen), ⟳ (portrait), MAP (the
 minimap), MIC, BLOW and LID. The menu has the renderer, widescreen, HD text, save states, the analog stick and
