@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <string>
 #include <vector>
@@ -20,6 +21,9 @@ struct Scene {
     std::vector<uint8_t> start;    // the geometry engine's state when its first command ran (see save_state)
     uint32_t num_vertices = 0, num_polygons = 0;  // what it built
     uint64_t vblank = 0;           // the VBlank that swapped it in
+    // The screen engine A (the 3D) was on when it was swapped in. Scenes with 3D on both screens alternate: one scene
+    // the top screen, the next the bottom one, and those two are never blended.
+    bool swap = false;
     // Engine A's sprites (OAM) while this scene was on screen: the game places them in the same tick as it builds the
     // scene, and they change at the same VBlank (taken at the VBlank that replaces the scene).
     std::array<uint16_t, 512> oam{};
@@ -44,6 +48,9 @@ public:
     bool interpolate = false;  // show a blended scene on frames where a new one arrives
     bool display_rate = false; // keep the last two scenes for render_between()
     uint64_t dump_at_vblank = 0;  // debugging: write the first scene swapped in at or after this VBlank to a file
+    // Debugging: ST_GX_TRACE=<from>-<to> (VBlanks) writes gx_trace.txt: each blended scene's draws that land away from
+    // the straight line between the two scenes (trace_blend), and engine A's sprites as they are blended.
+    uint64_t trace_from = 0, trace_to = 0;
 
     // 3D at the display's refresh rate, between emulated frames. A displayed frame `x` (0 to 1) of an emulated frame
     // after the end of the current one shows the latest two scenes blended: from the one before at the frame the
@@ -63,6 +70,8 @@ private:
     static void vblank_hook(void* self, bool flushed);
     void on_command(uint8_t op, uint32_t param);
     void on_vblank(bool flushed);
+    bool tracing() const { return trace_ && vblanks_ >= trace_from && vblanks_ <= trace_to; }
+    void trace_sprites(const char* what, const uint16_t* old, const uint16_t* now, const uint16_t* out);
 
     void add_probe(const Scene& prev, const Scene& scene);
     void dump(const Scene& prev, const Scene& scene);
@@ -103,6 +112,7 @@ private:
     int checked_ = 0, check_failed_ = 0;
     int interpolated_ = 0, not_interpolated_ = 0, cuts_ = 0, snapped_ = 0, sprites_moved_ = 0;
     double replay_ms_ = 0;
+    std::FILE* trace_ = nullptr;
 };
 
 }  // namespace ntr::gx

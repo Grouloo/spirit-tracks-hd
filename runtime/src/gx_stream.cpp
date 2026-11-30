@@ -103,6 +103,14 @@ Streams::Streams(melonDS::GPU3D& gpu3d) : g_(gpu3d) {
     melonDS::FfccGxVBlankHook = &Streams::vblank_hook;
     melonDS::FfccOamHookContext = this;
     melonDS::FfccOamHook = &Streams::oam_hook;
+    if (const char* env = std::getenv("ST_GX_TRACE")) {
+        unsigned long long from = 0, to = 0;
+        if (std::sscanf(env, "%llu-%llu", &from, &to) == 2 && to >= from) {
+            trace_from = from, trace_to = to;
+            trace_ = std::fopen("gx_trace.txt", "w");
+            if (trace_) log("gx: tracing VBlanks %llu to %llu into gx_trace.txt\n", from, to);
+        }
+    }
 }
 
 Streams::~Streams() {
@@ -112,6 +120,7 @@ Streams::~Streams() {
     melonDS::FfccGxCommandHookContext = nullptr;
     melonDS::FfccOamHook = nullptr;
     melonDS::FfccOamHookContext = nullptr;
+    if (trace_) std::fclose(trace_);
 }
 
 void Streams::command_hook(void* self, uint8_t op, uint32_t param) { static_cast<Streams*>(self)->on_command(op, param); }
@@ -119,10 +128,39 @@ void Streams::vblank_hook(void* self, bool flushed) { static_cast<Streams*>(self
 
 void Streams::oam_hook(void* self, int engine, uint16_t* oam) {
     Streams& s = *static_cast<Streams*>(self);
-    if (engine != 0 || !s.oam_den_) return;
+    if (engine != 0) return;
+    if (!s.oam_den_) {
+        if (s.tracing()) s.trace_sprites("game", nullptr, oam, nullptr);
+        return;
+    }
     std::array<uint16_t, 512> now;
     std::memcpy(now.data(), oam, sizeof now);
     s.sprites_moved_ += blend_oam(s.oam_from_.data(), now.data(), oam, s.oam_num_, s.oam_den_);
+    if (s.tracing()) s.trace_sprites("blended", s.oam_from_.data(), now.data(), oam);
+}
+
+// One line: every sprite shown (slot:x,y), and for a blended frame where it was in `old` (the same slot) and where it
+// was drawn.
+void Streams::trace_sprites(const char* what, const uint16_t* old, const uint16_t* now, const uint16_t* out) {
+    const auto pos = [](const uint16_t* o, int i, int& x, int& y) {
+        const uint16_t a0 = o[i * 4], a1 = o[i * 4 + 1];
+        if (!(a0 & 0x100) && (a0 & 0x200)) return false;
+        y = a0 & 0xFF;
+        if (y >= 192) y -= 256;
+        x = a1 & 0x1FF;
+        if (x >= 256) x -= 512;
+        return true;
+    };
+    std::fprintf(trace_, "vb %llu sprites %s:", (unsigned long long)vblanks_, what);
+    for (int i = 0; i < 128; i++) {
+        int x, y;
+        if (!pos(now, i, x, y)) continue;
+        std::fprintf(trace_, " %d:%d,%d t%03x", i, x, y, now[i * 4 + 2] & 0x3FF);
+        int ox, oy, dx, dy;
+        if (old && pos(old, i, ox, oy) && (ox != x || oy != y)) std::fprintf(trace_, " was %d,%d", ox, oy);
+        if (out && pos(out, i, dx, dy) && (dx != x || dy != y)) std::fprintf(trace_, " drawn %d,%d", dx, dy);
+    }
+    std::fprintf(trace_, "\n");
 }
 
 void Streams::on_command(uint8_t op, uint32_t param) {
@@ -139,6 +177,18 @@ void Streams::on_command(uint8_t op, uint32_t param) {
 
 void Streams::on_vblank(bool flushed) {
     ++vblanks_;
+    if (tracing()) {
+        // Both 2D engines' layers: display control, each BG's scroll, and BG2/3's affine origin and matrix.
+        for (const melonDS::GPU2D* u : {&g_.GPU.GPU2D_A, &g_.GPU.GPU2D_B}) {
+            std::fprintf(trace_, "vb %llu bg%c dispcnt %08x", (unsigned long long)vblanks_, u == &g_.GPU.GPU2D_A ? 'A' : 'B',
+                         u->DispCnt);
+            for (int k = 0; k < 4; k++) std::fprintf(trace_, " bg%d %04x %d,%d", k, u->BGCnt[k], u->BGXPos[k], u->BGYPos[k]);
+            for (int k = 0; k < 2; k++)
+                std::fprintf(trace_, " ref%d %.2f,%.2f [%d %d %d %d]", k + 2, u->BGXRef[k] / 256.0, u->BGYRef[k] / 256.0,
+                             u->BGRotA[k], u->BGRotB[k], u->BGRotC[k], u->BGRotD[k]);
+            std::fprintf(trace_, "\n");
+        }
+    }
     // The frame after one with blended sprites shows the game's own again: the 2D engine copies OAM afresh.
     if (oam_den_) {
         oam_den_ = 0;
@@ -151,8 +201,14 @@ void Streams::on_vblank(bool flushed) {
     }
     if (done_.empty()) return;
     Scene scene = std::move(done_.back());
+    const size_t flushes = done_.size();
     done_.clear();
     scene.vblank = vblanks_;
+    scene.swap = g_.GPU.ScreenSwap;
+    if (tracing())
+        std::fprintf(trace_, "vb %llu: new scene (%zu entries, %zu flushes this frame, %s, screen swap %d), previous at vb %llu\n",
+                     (unsigned long long)vblanks_, scene.entries.size(), flushes, flushed ? "swapped" : "not swapped",
+                     int(scene.swap), (unsigned long long)prev_.vblank);
     // (The game has not written the new scene's sprites yet: OAM still holds the outgoing scene's.)
     if (have_prev_) {
         std::memcpy(prev_.oam.data(), g_.GPU.OAM, sizeof prev_.oam);
@@ -248,12 +304,19 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
     // the game's usual two-frame step that is the midpoint. (A one-frame step is a catch-up after a late scene, and
     // long gaps are loading or pauses: those show the real scene.)
     const int gap = int(scene.vblank - prev.vblank);
-    if (gap < 2 || gap > 4) {
+    if (gap < 2 || gap > 4 || prev.swap != scene.swap) {
         ++not_interpolated_;
         return;
     }
     std::vector<Entry> entries = scene.entries;
-    const Blend b = blend(prev.entries, scene.entries, entries, gap - 1, gap);
+    std::vector<char> why;
+    const Blend b = blend(prev.entries, scene.entries, entries, gap - 1, gap, tracing() ? &why : nullptr);
+    if (tracing()) {
+        std::fprintf(trace_, "vb %llu: blend %d/%d (gap %d): %zu params, %zu snapped%s, %s opcodes\n",
+                     (unsigned long long)vblanks_, gap - 1, gap, gap, b.blended, b.snapped, b.cut ? ", CUT" : "",
+                     same_opcodes(prev.entries, scene.entries) ? "same" : "different");
+        if (!b.cut) std::fputs(trace_blend(prev.entries, scene.entries, entries, double(gap - 1) / gap, why, 2).c_str(), trace_);
+    }
     cuts_ += b.cut;
     snapped_ += int(b.snapped);
     if (b.blended == 0) {
@@ -277,17 +340,27 @@ uint32_t Streams::render_between(double x, const std::function<uint32_t()>& rend
     const double since = double(vblanks_ - prev_.vblank) + std::clamp(x, 0.0, 1.0);
     const int gap = have_older_ ? int(prev_.vblank - older_.vblank) : 0;
     uint32_t out = 0;
-    if (gap >= 2 && gap <= 4 && since < gap && !prev_.start.empty()) {
+    if (gap >= 2 && gap <= 4 && since < gap && !prev_.start.empty() && older_.swap == prev_.swap) {
         constexpr int kDen = 1 << 12;
         std::vector<Entry> entries = prev_.entries;
-        const Blend b = blend(older_.entries, prev_.entries, entries, int(since / gap * kDen), kDen);
+        std::vector<char> why;
+        const Blend b = blend(older_.entries, prev_.entries, entries, int(since / gap * kDen), kDen, tracing() ? &why : nullptr);
+        if (tracing()) {
+            std::fprintf(trace_, "vb %llu x %.2f: between, t %.3f (gap %d): %zu params, %zu snapped%s\n",
+                         (unsigned long long)vblanks_, x, since / gap, gap, b.blended, b.snapped, b.cut ? ", CUT" : "");
+            if (!b.cut)
+                std::fputs(trace_blend(older_.entries, prev_.entries, entries, double(int(since / gap * kDen)) / kDen, why, 2).c_str(), trace_);
+        }
         if (!b.cut && b.blended) {
             replay(prev_, entries);
             // The sprites with it: from the older scene's to the ones on screen now (the latest scene's).
             between_oam_on_ = older_.has_oam;
-            if (between_oam_on_)
+            if (between_oam_on_) {
                 sprites_moved_ += blend_oam(older_.oam.data(), reinterpret_cast<const uint16_t*>(g_.GPU.OAM), between_oam_.data(),
                           int(since / gap * kDen), kDen);
+                if (tracing())
+                    trace_sprites("between", older_.oam.data(), reinterpret_cast<const uint16_t*>(g_.GPU.OAM), between_oam_.data());
+            }
             out = render();
             between_oam_on_ = false;
             restore_real();

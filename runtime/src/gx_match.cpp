@@ -4,7 +4,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace ntr::gx {
 
@@ -91,10 +93,15 @@ namespace {
 // scenes jumped rather than moved (a camera cut, a teleport): it is not blended.
 constexpr int32_t kJumpLinear = 0x800;         // 0.5 in a rotation/scale element
 constexpr int32_t kJumpTranslation = 0x10000;  // 16 units
+// An object (not the camera) that moves further than this in one scene jumped: the game moved it, or gave its slot
+// to another object. Walking, Link moves some 0.4 units a scene; at 16 units, an object that jumped across the screen
+// (an NPC catching up with Link, its shadow) was drawn halfway, where it never was.
+constexpr int32_t kJumpObject = 0x4000;  // 4 units
 
 // Whether the matrix command starting at a[ia] / b[ib] jumped. With `outside_3x3`, only the parameters outside its
 // 3x3 part are checked (the translation, and the w column of a 4x4), for when that part is blended as a rotation.
-bool jumped(const std::vector<Entry>& a, size_t ia, const std::vector<Entry>& b, size_t ib, bool outside_3x3 = false) {
+bool jumped(const std::vector<Entry>& a, size_t ia, const std::vector<Entry>& b, size_t ib, bool outside_3x3 = false,
+            int32_t translation_limit = kJumpTranslation) {
     const uint8_t op = b[ib].op;
     const int n = entry_count(op);
     for (int k = 0; k < n; k++) {
@@ -104,7 +111,7 @@ bool jumped(const std::vector<Entry>& a, size_t ia, const std::vector<Entry>& b,
         // The translation row: the last three parameters of 4x4 (before w) and 4x3 loads/multiplies, and translate.
         const bool translation = op == 0x1C || ((op == 0x17 || op == 0x19) && k >= 9) ||
                                  ((op == 0x16 || op == 0x18) && k >= 12 && k < 15);
-        if (std::abs(d) > (translation ? kJumpTranslation : kJumpLinear)) return true;
+        if (std::abs(d) > (translation ? translation_limit : kJumpLinear)) return true;
     }
     return false;
 }
@@ -410,7 +417,7 @@ World blend_in_world(const std::vector<Entry>& a, size_t ia, const std::vector<E
         return World::Unsupported;
     const Affine oa = then(ma, ca_inv), ob = then(mb, cb_inv);  // the object in the world
     for (int k = 0; k < 3; k++)
-        if (std::abs(ob.t[k] - oa.t[k]) > 16.0) return World::Jumped;  // (it moved 16 units or more: a jump)
+        if (std::abs(ob.t[k] - oa.t[k]) > kJumpObject / 4096.0) return World::Jumped;  // (it jumped)
     Mat3 qa, qb;
     if (!rotation_of(oa.r, qa) || !rotation_of(ob.r, qb)) return World::Unsupported;
     if ((det(qa) < 0) != (det(qb) < 0)) return World::Unsupported;
@@ -453,7 +460,12 @@ World blend_in_world(const std::vector<Entry>& a, size_t ia, const std::vector<E
 
 }  // namespace
 
-Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vector<Entry>& out, int num, int den) {
+Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vector<Entry>& out, int num, int den,
+            std::vector<char>* why) {
+    if (why) why->assign(b.size(), 0);
+    const auto mark = [&](size_t i, char c) {
+        if (why && i < why->size()) (*why)[i] = c;
+    };
     // A camera cut: show the new scene as it is.
     const size_t cam_a = camera_load(a), cam_b = camera_load(b);
     if (cam_a != SIZE_MAX && cam_b != SIZE_MAX && b[cam_b].op == a[cam_a].op &&
@@ -489,6 +501,38 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
     const bool have_cameras = cam_a != SIZE_MAX && cam_b != SIZE_MAX && a[cam_a].op == b[cam_b].op &&
                               cam_a + entry_count(a[cam_a].op) <= a.size() && cam_b + entry_count(b[cam_b].op) <= b.size() &&
                               read_affine(a, cam_a, cam_a_m) && read_affine(b, cam_b, cam_b_m);
+    // The camera is blended first, on its own: whatever is drawn after it (or after a copy of it) needs it blended,
+    // even where the streams do not line up around it. (When an object comes or goes, the run of commands around the
+    // camera, or one of its copies, can differ in length between the scenes and is not aligned: left as in `b`, it put
+    // everything drawn after it one scene ahead of the rest, which jumped while the camera turned.)
+    const size_t cam_len = have_cameras ? size_t(entry_count(b[cam_b].op)) : 0;
+    bool cam_changed = false;
+    for (size_t p = 0; p < cam_len; p++) cam_changed |= a[cam_a + p].param != b[cam_b + p].param;
+    char cam_how = 0;
+    if (cam_changed) {
+        if (blend_camera(a, cam_a, out, cam_b, double(num) / den)) {
+            cam_how = 'C';
+        } else {
+            // No turn, or no decomposition: element-wise (exact for a slide).
+            for (size_t p = 0; p < cam_len; p++) out[cam_b + p].param = lerp(a[cam_a + p].param, b[cam_b + p].param);
+            cam_how = 'X';
+        }
+        for (size_t p = 0; p < cam_len; p++) blended += a[cam_a + p].param != b[cam_b + p].param;
+        mark(cam_b, cam_how);
+    }
+    // Whether the matrix command at b[jb] is a copy of the camera (the same command and parameters).
+    const auto camera_copy = [&](size_t jb) {
+        if (!cam_how || jb == cam_b || b[jb].op != b[cam_b].op || jb + cam_len > b.size()) return false;
+        for (size_t p = 0; p < cam_len; p++)
+            if (b[jb + p].param != b[cam_b + p].param) return false;
+        return true;
+    };
+    std::vector<bool> done(cam_how ? b.size() : 0, false);
+    const auto copy_camera = [&](size_t jb) {
+        for (size_t p = 0; p < cam_len; p++) out[jb + p].param = out[cam_b + p].param;
+        done[jb] = true;
+        mark(jb, cam_how == 'C' ? 'c' : 'x');
+    };
     const auto blend_range = [&](size_t ia, size_t ib, size_t n) {
         for (size_t k = 0; k < n;) {
             const uint8_t op = out[ib + k].op;
@@ -498,15 +542,23 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
             if (!is_matrix_param_op(op) || len != size_t(entry_count(op))) continue;
             bool changed = false;
             for (size_t p = 0; p < len; p++) changed |= a[ja + p].param != b[jb + p].param;
-            if (!changed) continue;
+            if (!changed) {
+                mark(jb, '=');
+                continue;
+            }
             // Object matrices turn along the shortest arc; the camera too, about the axis it turned about
             // (blend_camera). (Its element-wise jumps are what detects cuts, above.)
             int rows[3];
             Linear linear = Linear::Unsupported;
-            if ((jb == cam_b || is_camera(ja, jb)) && blend_camera(a, ja, out, jb, double(num) / den)) {
-                for (size_t p = 0; p < len; p++) blended += a[ja + p].param != b[jb + p].param;
+            const bool camera = jb == cam_b || is_camera(ja, jb);
+            if (camera && cam_how) {  // (blended above)
+                if (jb != cam_b) {
+                    copy_camera(jb);
+                    for (size_t p = 0; p < len; p++) blended += a[ja + p].param != b[jb + p].param;
+                }
                 continue;
             }
+            if (camera) mark(jb, 'X');
             // A whole matrix loaded after the camera: blended in the world, before the blended camera.
             if ((op == 0x16 || op == 0x17) && (mode[jb] == 1 || mode[jb] == 2) && have_cameras && jb > cam_b) {
                 Affine cam_out;
@@ -514,28 +566,35 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
                 const World w = blend_in_world(a, ja, b, jb, out, cam_a_m, cam_b_m, cam_out, double(num) / den);
                 if (w == World::Blended) {
                     for (size_t p = 0; p < len; p++) blended += out[jb + p].param != b[jb + p].param;
+                    mark(jb, 'W');
                     continue;
                 }
                 if (w == World::Jumped) {
                     ++snapped;
+                    mark(jb, 'w');
                     continue;
                 }
             }
             if ((mode[jb] == 1 || mode[jb] == 2) && jb != cam_b && !is_camera(ja, jb) && linear_rows(op, rows)) {
-                if (jumped(a, ja, out, jb, /*outside_3x3=*/true)) {
+                if (jumped(a, ja, out, jb, /*outside_3x3=*/true, kJumpObject)) {
                     ++snapped;
+                    mark(jb, 'S');
                     continue;
                 }
                 linear = blend_linear(a, ja, out, jb, double(num) / den);
                 if (linear == Linear::Jumped) {
                     ++snapped;
+                    mark(jb, 'S');
                     continue;
                 }
             }
-            if (linear == Linear::Unsupported && jumped(a, ja, out, jb)) {
+            const bool object = (mode[jb] == 1 || mode[jb] == 2) && !camera;
+            if (linear == Linear::Unsupported && jumped(a, ja, out, jb, false, object ? kJumpObject : kJumpTranslation)) {
                 ++snapped;
+                mark(jb, 'S');
                 continue;
             }
+            if (!camera) mark(jb, linear == Linear::Blended ? 'L' : 'E');
             for (size_t p = 0; p < len; p++) {
                 if (a[ja + p].param == b[jb + p].param) continue;
                 ++blended;
@@ -552,7 +611,223 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
     const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
     for (const auto& [i, j] : align(ca, cb))
         if (ca[i].entries == cb[j].entries) blend_range(ca[i].first, cb[j].first, cb[j].entries);
+    // The copies of the camera where the streams did not line up.
+    if (cam_how)
+        for (size_t i = 0; i < b.size(); i += entry_count(b[i].op))
+            if (!done[i] && (mode[i] == 1 || mode[i] == 2) && camera_copy(i)) {
+                copy_camera(i);
+                blended += cam_len;
+            }
     return {blended, snapped, false};
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Debugging: where the draws of a blended scene end up on screen (trace_blend)
+
+namespace {
+
+using Mat4 = std::array<std::array<double, 4>, 4>;
+
+Mat4 identity4() {
+    Mat4 m{};
+    for (int i = 0; i < 4; i++) m[size_t(i)][size_t(i)] = 1;
+    return m;
+}
+
+Mat4 mul4(const Mat4& a, const Mat4& b) {
+    Mat4 r{};
+    for (size_t i = 0; i < 4; i++)
+        for (size_t j = 0; j < 4; j++)
+            for (size_t k = 0; k < 4; k++) r[i][j] += a[i][k] * b[k][j];
+    return r;
+}
+
+// A draw: the first vertex after a BEGIN_VTXS, on screen.
+struct Draw {
+    size_t index = 0;            // its BEGIN_VTXS
+    double x = 0, y = 0, w = 0;  // screen pixels, and the clip w (behind the eye when <= 0)
+    uint32_t tex = 0, attr = 0;
+    std::vector<size_t> chain;     // the matrix commands that made the position matrix, in order
+    std::array<double, 3> view{};  // the vertex in view space (position matrix only)
+};
+
+// Runs a stream's matrix stacks (projection and position; the vector and texture matrices do not move vertices).
+std::vector<Draw> draws(const std::vector<Entry>& e) {
+    std::vector<Draw> out;
+    Mat4 proj = identity4(), pos = identity4(), proj_saved = identity4();
+    std::array<Mat4, 32> stack;
+    std::array<std::vector<size_t>, 32> stack_chain;
+    std::vector<size_t> chain;
+    int sp = 0, mode = 0;
+    uint32_t tex = 0, attr = 0, pending_attr = 0;
+    std::array<int32_t, 3> v{};
+    bool want = false;
+    size_t begin = 0;
+    const auto param = [&](size_t i) { return int32_t(e[i].param) / 4096.0; };
+    for (size_t i = 0; i < e.size();) {
+        const uint8_t op = e[i].op;
+        const size_t n = size_t(entry_count(op));
+        if (i + n > e.size()) break;
+        Mat4 m = identity4();
+        bool load = false, mult = false;
+        switch (op) {
+        case 0x10: mode = int(e[i].param & 3); break;
+        case 0x11:
+            if (mode == 0) proj_saved = proj;
+            else if (mode != 3) {
+                stack[size_t(sp & 31)] = pos, stack_chain[size_t(sp & 31)] = chain;
+                sp = std::min(sp + 1, 31);
+            }
+            break;
+        case 0x12:
+            if (mode == 0) proj = proj_saved;
+            else if (mode != 3) {
+                int k = int(e[i].param & 63);
+                if (k >= 32) k -= 64;
+                sp = std::clamp(sp - k, 0, 31);
+                pos = stack[size_t(sp)], chain = stack_chain[size_t(sp)];
+            }
+            break;
+        case 0x13:
+            if (mode == 0) proj_saved = proj;
+            else if (mode != 3) stack[e[i].param & 31] = pos, stack_chain[e[i].param & 31] = chain;
+            break;
+        case 0x14:
+            if (mode == 0) proj = proj_saved;
+            else if (mode != 3) pos = stack[e[i].param & 31], chain = stack_chain[e[i].param & 31];
+            break;
+        case 0x15: load = true; break;
+        case 0x16: case 0x18:
+            for (size_t k = 0; k < 16; k++) m[k / 4][k % 4] = param(i + k);
+            (op == 0x16 ? load : mult) = true;
+            break;
+        case 0x17: case 0x19:
+            for (size_t k = 0; k < 12; k++) m[k / 3][k % 3] = param(i + k);
+            (op == 0x17 ? load : mult) = true;
+            break;
+        case 0x1A:
+            for (size_t k = 0; k < 9; k++) m[k / 3][k % 3] = param(i + k);
+            mult = true;
+            break;
+        case 0x1B:
+            for (size_t k = 0; k < 3; k++) m[k][k] = param(i + k);
+            mult = true;
+            break;
+        case 0x1C:
+            for (size_t k = 0; k < 3; k++) m[3][k] = param(i + k);
+            mult = true;
+            break;
+        case 0x29: pending_attr = e[i].param; break;
+        case 0x2A: tex = e[i].param; break;
+        case 0x40:
+            want = true, begin = i, attr = pending_attr;
+            break;
+        case 0x23:
+            v[0] = int16_t(e[i].param & 0xFFFF), v[1] = int16_t(e[i].param >> 16), v[2] = int16_t(e[i + 1].param & 0xFFFF);
+            break;
+        case 0x24:
+            for (size_t k = 0; k < 3; k++) {
+                int x = int((e[i].param >> (10 * k)) & 0x3FF);
+                if (x >= 512) x -= 1024;
+                v[k] = x * 64;
+            }
+            break;
+        case 0x25: v[0] = int16_t(e[i].param & 0xFFFF), v[1] = int16_t(e[i].param >> 16); break;
+        case 0x26: v[0] = int16_t(e[i].param & 0xFFFF), v[2] = int16_t(e[i].param >> 16); break;
+        case 0x27: v[1] = int16_t(e[i].param & 0xFFFF), v[2] = int16_t(e[i].param >> 16); break;
+        case 0x28:
+            for (size_t k = 0; k < 3; k++) {
+                int x = int((e[i].param >> (10 * k)) & 0x3FF);
+                if (x >= 512) x -= 1024;
+                v[k] += x / 8;
+            }
+            break;
+        default: break;
+        }
+        if (load || mult) {
+            if (mode == 0) proj = load ? m : mul4(m, proj);
+            else if (mode != 3) {
+                pos = load ? m : mul4(m, pos);
+                if (load) chain.clear();
+                if (chain.size() < 12) chain.push_back(i);
+            }
+        }
+        if (want && op >= 0x23 && op <= 0x28) {
+            want = false;
+            const std::array<double, 4> p{v[0] / 4096.0, v[1] / 4096.0, v[2] / 4096.0, 1};
+            std::array<double, 4> vw{}, c{};
+            for (size_t j = 0; j < 4; j++)
+                for (size_t k = 0; k < 4; k++) vw[j] += p[k] * pos[k][j];
+            for (size_t j = 0; j < 4; j++)
+                for (size_t k = 0; k < 4; k++) c[j] += vw[k] * proj[k][j];
+            Draw d;
+            d.index = begin, d.tex = tex, d.attr = attr, d.chain = chain, d.w = c[3];
+            d.view = {vw[0], vw[1], vw[2]};
+            if (std::abs(c[3]) > 1e-9) d.x = (c[0] / c[3] + 1) * 128, d.y = (1 - c[1] / c[3]) * 96;
+            out.push_back(d);
+        }
+        i += n;
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<Entry>& out,
+                        double t, const std::vector<char>& why, double threshold) {
+    // Where each entry of `b` is in `a`: the same index for the same opcodes, else through the aligned chunks.
+    std::vector<size_t> to_a(b.size(), SIZE_MAX);
+    if (same_opcodes(a, b)) {
+        for (size_t i = 0; i < b.size(); i++) to_a[i] = i;
+    } else {
+        const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
+        for (const auto& [i, j] : align(ca, cb))
+            if (ca[i].entries == cb[j].entries)
+                for (size_t k = 0; k < cb[j].entries; k++) to_a[cb[j].first + k] = ca[i].first + k;
+    }
+    const std::vector<Draw> da = draws(a), db = draws(b), dout = draws(out);
+    std::vector<const Draw*> a_at(a.size(), nullptr);
+    for (const Draw& d : da) a_at[d.index] = &d;
+    std::string text;
+    char line[512];
+    int total = 0, matched = 0, off = 0;
+    double worst = 0;
+    for (size_t k = 0; k < db.size() && k < dout.size(); k++) {
+        const Draw& nb = db[k];
+        const Draw& no = dout[k];
+        ++total;
+        if (nb.index != no.index || to_a[nb.index] == SIZE_MAX || !a_at[to_a[nb.index]]) continue;
+        const Draw& na = *a_at[to_a[nb.index]];
+        ++matched;
+        if (na.w <= 0 || nb.w <= 0 || no.w <= 0) continue;
+        const double ex = na.x + (nb.x - na.x) * t, ey = na.y + (nb.y - na.y) * t;
+        const double err = std::max(std::abs(no.x - ex), std::abs(no.y - ey));
+        const double moved = std::max(std::abs(nb.x - na.x), std::abs(nb.y - na.y));
+        if (err <= threshold) continue;
+        ++off;
+        worst = std::max(worst, err);
+        std::snprintf(line, sizeof line,
+                      "  draw @%zu tex %08x attr %08x: a (%.1f,%.1f) b (%.1f,%.1f) out (%.1f,%.1f) expected (%.1f,%.1f) "
+                      "err %.1f moved %.1f | view z a %.2f b %.2f out %.2f | chain",
+                      nb.index, nb.tex, nb.attr, na.x, na.y, nb.x, nb.y, no.x, no.y, ex, ey, err, moved, na.view[2],
+                      nb.view[2], no.view[2]);
+        text += line;
+        for (size_t c : nb.chain) {
+            const char w = c < why.size() && why[c] ? why[c] : '-';
+            std::snprintf(line, sizeof line, " %02x@%zu[%c]", b[c].op, c, w);
+            text += line;
+        }
+        text += '\n';
+    }
+    int counts[128] = {};
+    for (char c : why)
+        if (c > 0) ++counts[int(c)];
+    std::snprintf(line, sizeof line,
+                  "  summary: %d draws, %d matched, %d off by more than %.0f px (worst %.1f); matrices C%d c%d W%d w%d L%d "
+                  "E%d S%d =%d X%d\n",
+                  total, matched, off, threshold, worst, counts['C'], counts['c'], counts['W'], counts['w'], counts['L'],
+                  counts['E'], counts['S'], counts['='], counts['X']);
+    return line + text;
 }
 
 }  // namespace ntr::gx

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,17 @@ struct Blend {
     size_t snapped = 0;  // matrix commands that jumped, left as they are in `b`
     bool cut = false;
 };
-Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vector<Entry>& out, int num, int den);
+// With `why` (debugging), it is sized as `b` and each matrix command's first entry gets how it was blended:
+// 'C' the camera, 'c' a copy of it, 'W' in the world (blend_in_world), 'w' the same but jumped, 'L' as a rotation,
+// 'E' element-wise, 'S' snapped, '=' unchanged, 'X' a camera that did not decompose; 0 where the streams do not match.
+Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vector<Entry>& out, int num, int den,
+            std::vector<char>* why = nullptr);
+
+// Debugging (ST_GX_TRACE): runs the matrix stacks of `a`, `b` and the blended `out` (a copy of `b`), projects the
+// first vertex of every BEGIN_VTXS to the screen (256 x 192) in each, and reports in text the draws whose blended
+// position is further than `threshold` pixels from where a straight line from `a` to `b` puts it at `t`, with the
+// matrix commands that made their position matrix (and `why` for each), plus a one-line summary.
+std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<Entry>& out,
+                        double t, const std::vector<char>& why, double threshold);
 
 }  // namespace ntr::gx

@@ -101,12 +101,19 @@ void test_teleport() {
     CHECK(param(out, 0x1C, 0) == 0x41000);  // snaps
     CHECK(param(out, 0x1C, 1) == 0x2000);   // the others still blend
     CHECK(param(out, 0x17, 0, 9) == 0x1000);
+    // An NPC catching up with Link: 10 units in a scene is a jump too (it was drawn halfway, where it never was).
+    const auto c = scene(0, {{1, 0x1000}, {2, 0x1000}});
+    const auto d = scene(0, {{1, 0xB000}, {2, 0x2000}});
+    auto out2 = d;
+    ntr::gx::blend(c, d, out2, 1, 2);
+    CHECK(param(out2, 0x1C, 0) == 0xB000);
+    CHECK(param(out2, 0x1C, 1) == 0x1800);
 }
 
 void test_chunk_alignment() {
     // An object appears between two others: the opcode sequences differ, the common objects still line up.
     const auto a = scene(0, {{1, 0x1000}, {2, 0x1000}});
-    const auto b = scene(0, {{1, 0x3000}, {3, 0x5000}, {2, 0x7000}});
+    const auto b = scene(0, {{1, 0x3000}, {3, 0x5000}, {2, 0x3000}});
     CHECK(!ntr::gx::same_opcodes(a, b));
     auto out = b;
     const auto r = ntr::gx::blend(a, b, out, 1, 2);
@@ -114,7 +121,7 @@ void test_chunk_alignment() {
     CHECK(r.blended == 2);
     CHECK(param(out, 0x1C, 0) == 0x2000);  // object 1
     CHECK(param(out, 0x1C, 1) == 0x5000);  // the new object as it is
-    CHECK(param(out, 0x1C, 2) == 0x4000);  // object 2
+    CHECK(param(out, 0x1C, 2) == 0x2000);  // object 2
 }
 
 void test_chunk_alignment_sprites() {
@@ -285,6 +292,29 @@ void test_camera_copies() {
     for (int k = 0; k < 12; k++) CHECK(param(out, 0x17, 0, k) == param(out, 0x17, 1, k));
 }
 
+// The orbit scene with a copy of the camera before a group whose size changes between scenes (an object came): the
+// run of commands with the copy does not line up.
+std::vector<Entry> orbit_copy_then(double yaw, int vertices) {
+    auto s = orbit_scene(yaw);
+    std::vector<Entry> add;
+    for (const auto& e : s)
+        if (e.op == 0x17) add.push_back(e);
+    add.push_back({0x29, 7});
+    add.push_back({0x40, 0});
+    for (int v = 0; v < vertices; v++) add.push_back({0x23, 0x00100010}), add.push_back({0x23, 0x10});
+    add.push_back({0x41, 0});
+    s.insert(s.end() - 1, add.begin(), add.end());
+    return s;
+}
+
+void test_camera_copy_not_aligned() {
+    const auto a = orbit_copy_then(0, 3), b = orbit_copy_then(28, 6);
+    auto out = b;
+    ntr::gx::blend(a, b, out, 1, 2);
+    CHECK(param(out, 0x17, 0, 0) != param(b, 0x17, 0, 0));  // the camera is blended,
+    for (int k = 0; k < 12; k++) CHECK(param(out, 0x17, 0, k) == param(out, 0x17, 1, k));  // and its copy with it
+}
+
 // The orbit scene, then a billboard at world point (3, 0, 8): a whole 4x3 load facing the view (no rotation) at
 // where the camera draws that point.
 std::vector<Entry> orbit_billboard(double yaw) {
@@ -338,6 +368,7 @@ int main() {
     test_camera_turns();
     test_camera_orbit();
     test_camera_copies();
+    test_camera_copy_not_aligned();
     test_billboard_stays_in_the_world();
     test_identical_scenes();
     if (failures) {

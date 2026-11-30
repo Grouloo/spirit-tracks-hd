@@ -124,6 +124,26 @@ OpenGL renderer and Phantom Hourglass on the same phone were clean. The compute 
 none; the owner confirmed it on the phone. The menus now offer Software / Compute only; the OpenGL renderer draws only
 when a phone cannot run Compute (or with `--renderer opengl`). The temporary debug switch (09ca021) is removed.
 
+## Interpolation: tracing a blended scene (2026-11-30)
+
+`ST_GX_TRACE=<from>-<to>` (VBlanks, environment variable) makes the program write `gx_trace.txt` in its working
+folder: for every blended scene, the draws whose blended position on screen is more than 2 pixels off the straight
+line between the two scenes (`gx::trace_blend` runs the matrix stacks of both scenes and of the blend, and projects
+the first vertex of each BEGIN_VTXS), with the matrix commands that made their position and how each was blended
+(C camera, c / x a copy of it, W in the world, L as a rotation, E element-wise, S snapped, `-` not aligned); engine
+A's sprites as they are blended; and both 2D engines' BG scroll registers. Findings, fixed:
+
+- When an object comes or goes, the scenes' opcodes differ and they are matched by chunks; a chunk that holds a copy
+  of the camera and changed length was left as in the new scene, so everything drawn after that copy was one scene
+  ahead of the rest (`17[-]` in the trace). While the camera turns, those objects jumped. The camera is now blended
+  first and every copy of it gets the blended camera, aligned or not.
+- An object that jumps (an NPC catching up with Link, 11 units in one scene, and its shadow) was drawn halfway: the
+  jump limit for objects was 16 units, about the width of the screen. It is 4 units now (the camera keeps 16).
+- Scenes with 3D on both screens (the opening) alternate screens every scene; a late scene (gap 2) blended a top
+  screen's scene with a bottom screen's. Scenes for different screens are no longer blended.
+- Hyrule Castle's platform: the rails scroll with the ground and walls (measured on screenshots, with and without
+  interpolation), about 10% faster than the castle wall behind them: parallax, not a bug.
+
 ## History
 
 - 2026-10-12: project created from ph-recomp; config imported from zeldaret/st; hooks matched; DS Protect hooks;
