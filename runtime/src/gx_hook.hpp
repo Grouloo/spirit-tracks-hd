@@ -24,6 +24,10 @@ extern int FfccHudMoved[32][5];
 extern int FfccHudMovedCount;
 // Frames since the game's HUD (a sprite at a side edge, top or bottom band) was last on engine A's screen (st patch).
 extern int FfccHudSeen;
+// GPU3D_OpenGL.cpp / GPU3D_Compute.cpp: called with the finished 3D picture (colour texture, depth texture or 0, width,
+// height, scale) before engine A composites it, in the GL context (st patch: runtime/src/gl_cinema.cpp).
+extern void (*FfccPost3DHook)(void*, unsigned, unsigned, int, int, int);
+extern void* FfccPost3DContext;
 // The HUD's clusters go to their side in the top and bottom bands, the bottom bar stays at the left (Phantom Hourglass).
 extern int FfccHudSides;
 // Stable texture mapping: quads with texture coordinates no perspective transform fits are cut into a grid.

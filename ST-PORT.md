@@ -191,14 +191,27 @@ the frame last shown. Limits: the game draws only what its own camera sees (turn
 clear colour) and reads the stylus with its own camera.
 
 Smooth cuts (`Runtime::set_smooth_cuts`, the menu's "Camera cuts", `smooth_cuts=` in settings.ini,
-`--no-smooth-cuts`): at a new scene whose camera jumped (`gx::camera_cut`, the test blend uses), if at least a quarter
-of its objects are found again where they were in the world (`gx::same_place`, by chunk_pairs), the view goes over 42
+`--no-smooth-cuts`): at a new scene whose camera jumped (`gx::camera_cut`, the test blend uses), if at least 15% of its
+objects are found again where they were in the world (`gx::same_place`, by chunk_pairs), the view goes over 42
 frames (0.7 s, smoothstep) from the old shot to the game's camera as it is then (`gx::camera_between`: the rotation
 along the shortest arc, the point each looks at and its depth in straight lines), through the same replay as the view
 of our own (`gx::view_from`). A cut during a transition starts from where that one is. A fade to somewhere else (the
 opening after its loading: 0% in the same place) stays a cut; so do scenes with 3D on both screens. Checked with
 `ST_FAKE_CUT=<VBlank>` (debugging: a transition from the game's view turned 70 degrees and tilted 20, in Link's
 village, at 60 fps and Free); a real one (the train leaving a station) not yet.
+
+## Cinema: bars and depth of field (2026-11-30)
+
+`Runtime::set_cinema(bars, dof)` (each 0 off, 1 in cutscenes, 2 always; menu "Cinema bars" and "Depth of field",
+`cinema_bars=` / `cinema_dof=` in settings.ini, `--cinema bars:dof`). A post-process of the finished 3D picture,
+before engine A composites it (third_party/CMakeLists.txt: `FfccPost3DHook` at the end of both 3D renderers'
+RenderFrame; runtime/src/gl_cinema.cpp), so dialogue text and the HUD stay on top of the bars. "In cutscenes": the
+game's HUD gone for 20 frames (`FfccHudSeen`). Both come in and go out over half a second (the 3D is drawn again
+while they change). Bars down to 2.39:1 (2:1 on a 4:3 picture). The depth of field (OpenGL: its depth buffer)
+focuses on the nearest of nine depths around the middle of the picture and blurs by |1 - focus / depth| (the game
+draws with the w-buffer: depth goes with distance; measured with `ST_DOF_DEBUG=2`, `=1` shows the blur map), 24 taps
+on a spiral, each only where its own blur reaches (no sharp subject smeared over the background). Free mode's frames
+get them too (GlBetween draws the 3D again through the same hook).
 
 ## History
 

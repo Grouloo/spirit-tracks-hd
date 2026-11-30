@@ -187,6 +187,11 @@ public:
     // Smooth cuts: a camera cut to another shot of the same place (the train leaving a station) becomes a camera move
     // of 0.7 s from the old shot to the new one. Not across fades.
     virtual void set_smooth_cuts(bool on) = 0;
+
+    // Cinema (OpenGL and Compute renderers): black bars above and below the 3D (under the 2D: dialogue text stays on
+    // top), and a depth of field focused on the middle of the picture (OpenGL only). Each 0 off, 1 in cutscenes (the
+    // game's HUD gone), 2 always; they come in and go out over half a second.
+    virtual void set_cinema(int bars, int depth_of_field) = 0;
 };
 
 // The microphone: while on, the DS's mic hears loud noise, as when the player blows into it or shouts (a button can

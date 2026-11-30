@@ -13,7 +13,7 @@ constexpr uint32_t kShade = 0x55000000, kPanel = 0xF0181820, kRow = 0xFF2A2A34, 
                    kAccent = 0xFF8AB4FF, kWhite = 0xFFFFFFFF, kHint = 0xFF9090A0, kOff = 0xFF606068,
                    kEmpty = 0xFF121218;
 
-enum RowId { kScreen, kRenderer, kResolution, kTextures, kFixes, kInterp, kInterpRate, kVsync, kSmoothCuts, kPicture, kHdText, kSize, kWide, kFps, kFullscreen, kStick, kLanguage,
+enum RowId { kScreen, kRenderer, kResolution, kTextures, kFixes, kInterp, kInterpRate, kVsync, kSmoothCuts, kCinemaBars, kCinemaDof, kPicture, kHdText, kSize, kWide, kFps, kFullscreen, kStick, kLanguage,
              kContinue, kQuit,
              kRowCount };
 constexpr int kScales[] = {2, 4, 6, 8};
@@ -67,6 +67,11 @@ Menu::Geometry Menu::geometry(const MenuState& s, float win_w, float win_h, floa
         r[kVsync] = {"VSync (Free)", {"Off", "On"}, free ? (s.vsync ? 1 : 0) : -1, {free, free}, {}, {}};
     }
     r[kSmoothCuts] = {"Camera cuts", {"Cut", "Smooth"}, s.smooth_cuts ? 1 : 0, {true, true}, {}, {}};
+    r[kCinemaBars] = {"Cinema bars (GPU)", {"Off", "Cutscenes", "Always"}, s.gpu ? s.cinema_bars : 0, {true, s.gpu, s.gpu}, {}, {}};
+    {
+        const bool gl = s.gpu && !s.compute;  // (it needs the OpenGL renderer's depth buffer)
+        r[kCinemaDof] = {"Depth of field (OpenGL)", {"Off", "Cutscenes", "Always"}, gl ? s.cinema_dof : 0, {true, gl, gl}, {}, {}};
+    }
     r[kPicture] = {"Picture", {"Sharp", "Smooth"}, s.smooth ? 1 : 0, {true, true}, {}, {}};
     r[kHdText] = {"HD text", {"Off", "On"}, s.hd_text ? 1 : 0, {true, true}, {}, {}};
     r[kSize] = {"Picture size", {"Fit", "Stretch"}, s.stretch ? 1 : 0, {true, true}, {}, {}};
@@ -166,6 +171,14 @@ MenuResult Menu::choose(int row, int choice, MenuState& s) {
         case kPicture: s.smooth = choice == 1; break;
         case kHdText: s.hd_text = choice == 1; break;
         case kSmoothCuts: s.smooth_cuts = choice == 1; break;
+        case kCinemaBars:
+            if (choice != 0 && !s.gpu) return MenuResult::None;
+            s.cinema_bars = choice;
+            break;
+        case kCinemaDof:
+            if (choice != 0 && (!s.gpu || s.compute)) return MenuResult::None;
+            s.cinema_dof = choice;
+            break;
         case kSize: s.stretch = choice == 1; break;
         case kWide:
             if (choice != 0 && !s.gpu) return MenuResult::None;

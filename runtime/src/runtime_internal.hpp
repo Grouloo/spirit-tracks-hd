@@ -12,6 +12,7 @@
 #include "NDS.h"
 #include "fiber.hpp"
 #include "gl_between.hpp"
+#include "gl_cinema.hpp"
 #include "input_latch.hpp"
 #include "gx_stream.hpp"
 #include "ntr/recomp.h"
@@ -77,6 +78,7 @@ public:
     uint32_t peek32(uint32_t address) const override;
     void set_view_offset(double yaw, double pitch, double x, double y, double dolly) override;
     void set_smooth_cuts(bool on) override;
+    void set_cinema(int bars, int depth_of_field) override;
 
     // ---- save states (savestate.cpp) ----
     bool save_requested() const { return save_requested_; }
@@ -237,6 +239,7 @@ private:
     // GX command streams: frame interpolation, --gx-probe, --gx-check.
     std::unique_ptr<gx::Streams> gx_;
     std::unique_ptr<GlBetween> between_;  // frames between emulated frames (display_rate)
+    std::unique_ptr<GlCinema> cinema_;    // bars and depth of field (set_cinema)
     double perf_host_s_ = 0, perf_max_s_ = 0;
     u64 perf_steps_mark_ = 0, perf_calls_mark_ = 0;
 };

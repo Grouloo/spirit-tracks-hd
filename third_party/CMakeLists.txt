@@ -119,6 +119,12 @@ ffcc_patch(gpu3d_gl_src GPU3D_OpenGL.cpp "    glDrawElements(primtype, numindice
   "    glDrawElements(primtype, numindices, GL_UNSIGNED_SHORT, (void*)(uintptr_t)(rp->IndicesOffset * 2));\n    ph_unbind_wrap_samplers(); // ph patch\n")
 ffcc_patch(gpu3d_gl_src GPU3D_OpenGL.cpp "    glDrawElements(GL_LINES, numindices, GL_UNSIGNED_SHORT, (void*)(uintptr_t)(rp->EdgeIndicesOffset * 2));\n"
   "    glDrawElements(GL_LINES, numindices, GL_UNSIGNED_SHORT, (void*)(uintptr_t)(rp->EdgeIndicesOffset * 2));\n    ph_unbind_wrap_samplers(); // ph patch\n")
+# st patch: a post-process of the finished 3D picture, before engine A composites it with its 2D (cinema bars, depth
+# of field: runtime/src/gl_cinema.cpp): the colour texture, the depth texture (0 for the compute renderer), the size.
+ffcc_patch(gpu3d_gl_src GPU3D_OpenGL.cpp "void GLRenderer3D::RenderFrame()\n"
+  "void (*FfccPost3DHook)(void*, unsigned, unsigned, int, int, int) = nullptr; // st patch\nvoid* FfccPost3DContext = nullptr; // st patch\n\nvoid GLRenderer3D::RenderFrame()\n")
+ffcc_patch(gpu3d_gl_src GPU3D_OpenGL.cpp "        RenderSceneChunk(0, 192);\n    }\n}\n"
+  "        RenderSceneChunk(0, 192);\n    }\n    if (FfccPost3DHook) FfccPost3DHook(FfccPost3DContext, ColorBufferTex, DepthBufferTex, ScreenW, ScreenH, ScaleFactor); // st patch\n}\n")
 ffcc_write_patched(gpu3d_gl_src ${CMAKE_CURRENT_BINARY_DIR}/melonds_patched/GPU3D_OpenGL.cpp)
 
 # GPU_OpenGL.cpp: with FfccWideExtra set, the final output (both screens' layers) is (256 + 2 * extra) pixels wide: engine
@@ -238,6 +244,10 @@ ffcc_patch(gpu3d_compute_src GPU3D_Compute.cpp "    CoarseTileW = CoarseTileCoun
   "    CoarseTileW = CoarseTileCountX * TileSize;\n    CoarseTileH = CoarseTileCountY * TileSize;\n    ScreenWidth = ((ScreenWidth + CoarseTileW - 1) / CoarseTileW) * CoarseTileW; // ph patch: pad the hidden edge for whole compute tiles\n    FfccComputeOutputWidth = ScreenWidth / ScaleFactor; // ph patch\n")
 ffcc_patch(gpu3d_compute_src GPU3D_Compute.cpp "    glDispatchCompute(TilesPerLine*TileLines/ClearCoarseBinMaskLocalSize, 1, 1);\n"
   "    glDispatchCompute((TilesPerLine*TileLines + ClearCoarseBinMaskLocalSize - 1)/ClearCoarseBinMaskLocalSize, 1, 1); // ph patch: clear the padded tile range\n")
+ffcc_patch(gpu3d_compute_src GPU3D_Compute.cpp "extern int FfccWideExtra; // ph patch\n"
+  "extern int FfccWideExtra; // ph patch\nextern void (*FfccPost3DHook)(void*, unsigned, unsigned, int, int, int); // st patch\nextern void* FfccPost3DContext; // st patch\n")
+ffcc_patch(gpu3d_compute_src GPU3D_Compute.cpp "    glBindSampler(2, 0);\n"
+  "    glBindSampler(2, 0);\n    if (FfccPost3DHook) FfccPost3DHook(FfccPost3DContext, Framebuffer, 0, ScreenWidth, ScreenHeight, ScaleFactor); // st patch\n")
 ffcc_write_patched(gpu3d_compute_src ${CMAKE_CURRENT_BINARY_DIR}/melonds_patched/GPU3D_Compute.cpp)
 file(READ ${MS}/GPU3D_Compute_shaders.h gpu3d_compute_sh)
 string(REPLACE "\r\n" "\n" gpu3d_compute_sh "${gpu3d_compute_sh}")

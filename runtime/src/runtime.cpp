@@ -158,6 +158,7 @@ RuntimeImpl::RuntimeImpl(std::vector<uint8_t> rom, const GameCode& code, Host& h
 }
 
 RuntimeImpl::~RuntimeImpl() {
+    melonDS::FfccPost3DHook = nullptr;  // (cinema_ goes with this object)
     if (!options.profile_path.empty()) {
         if (FILE* f = std::fopen(options.profile_path.c_str(), "w")) {
             std::fprintf(f, "# address first_frame last_frame calls cycles (%llu frames)\n", (unsigned long long)frames_);
@@ -365,6 +366,8 @@ void RuntimeImpl::end_frame() {
         const bool drawn_swap = melonDS::FfccDrawnScreenSwap >= 0 ? melonDS::FfccDrawnScreenSwap != 0 : n.GPU.ScreenSwap;
         frame.wide_layer = drawn_swap ? 0 : 1;
         frame.hud_absent = melonDS::FfccHudSeen;
+        // (Bars and blur coming in or going out: the 3D is drawn again with them even if the scene did not change.)
+        if (cinema_ && cinema_->frame(melonDS::FfccHudSeen > 20)) n.GPU.GPU3D.RenderFrameIdentical = false;
         if (melonDS::FfccHudEdges) {
             frame.hud_moves = std::clamp(melonDS::FfccHudMovedCount, 0, 32);
             for (int i = 0; i < frame.hud_moves; i++) {
@@ -1055,6 +1058,7 @@ void RuntimeImpl::apply_video(VideoSettings s) {
     }
     video_ = s;
     video_applied_ = true;
+    if (cinema_) cinema_->forget();
     log("video: %s renderer, %dx (%dx%d per screen)%s\n", renderer_name(s.renderer), s.scale,
         (256 + 2 * s.wide_extra) * s.scale, 192 * s.scale,
         s.display_rate  ? ", 3D interpolated to the display's refresh rate"
@@ -1070,6 +1074,19 @@ void RuntimeImpl::set_view_offset(double yaw, double pitch, double x, double y, 
         gx_->display_rate = video_.display_rate && !options.gx_check;
     }
     gx_->set_view({yaw, pitch, x, y, dolly});
+}
+
+void RuntimeImpl::set_cinema(int bars, int depth_of_field) {
+    if (!cinema_) {
+        if (!bars && !depth_of_field) return;
+        cinema_ = std::make_unique<GlCinema>();
+        melonDS::FfccPost3DContext = cinema_.get();
+        melonDS::FfccPost3DHook = [](void* self, unsigned color, unsigned depth, int w, int h, int scale) {
+            static_cast<GlCinema*>(self)->post(color, depth, w, h, scale);
+        };
+    }
+    cinema_->bars_mode = bars;
+    cinema_->dof_mode = depth_of_field;
 }
 
 void RuntimeImpl::set_smooth_cuts(bool on) {

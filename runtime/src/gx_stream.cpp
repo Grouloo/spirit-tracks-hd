@@ -464,7 +464,7 @@ void Streams::check_cut(const Scene& prev, const Scene& scene) {
     if (prev.swap != scene.swap || !camera_cut(prev.entries, scene.entries)) return;
     const double place = same_place(prev.entries, scene.entries);
     Camera from, to;
-    if (place < 0.25 || !scene_camera(prev.entries, from) || !scene_camera(scene.entries, to)) {
+    if (place < 0.15 || !scene_camera(prev.entries, from) || !scene_camera(scene.entries, to)) {
         if (tracing())
             std::fprintf(trace_, "vb %llu: camera cut, not smoothed (%.0f%% of the objects in the same place)\n",
                          (unsigned long long)vblanks_, place * 100);
