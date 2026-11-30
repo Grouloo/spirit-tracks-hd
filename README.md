@@ -221,6 +221,9 @@ Tab/F2 switch screens, F3 sharp/smooth, F4 FPS counter, F11 fullscreen, F12 scre
 Gamepads work too (the menu can make the left stick an analog stick). On the train (Europe, revision 0): B / Y (A / X on an
 Xbox pad) move the gear lever a notch up / down, A (Xbox B) or the left stick's click blows the whistle, and the right
 stick looks around.
+Testing the camera (PC, numpad): 4 / 6 turn the view about what the camera looks at, 8 / 2 tilt it, 7 / 9 closer /
+farther, 1 / 3 and - / + move it, 5 back to the game's view. (The game still draws only what its own camera sees, and
+the stylus still aims with the game's camera.)
 The menu's "Smooth 3D (GPU)" shows the game's 30 fps 3D at 60 (blended scenes, one frame of latency), or "Free":
 at the rate chosen below it (30 to 120 frames a second, or the screen's refresh rate), each frame blended to its moment,
 with VSync (on by default) against tearing.

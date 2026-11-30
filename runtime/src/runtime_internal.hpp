@@ -75,6 +75,7 @@ public:
     void request_save_state() override;
     void request_load_state(std::vector<uint8_t> state) override;
     uint32_t peek32(uint32_t address) const override;
+    void set_view_offset(double yaw, double pitch, double x, double y, double dolly) override;
 
     // ---- save states (savestate.cpp) ----
     bool save_requested() const { return save_requested_; }

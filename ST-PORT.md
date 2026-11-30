@@ -178,6 +178,19 @@ scene, this blend, the next scene), how much its step changes, in screen pixels,
 - Hyrule Castle's platform: the rails scroll with the ground and walls (measured on screenshots, with and without
   interpolation), about 10% faster than the castle wall behind them: parallax, not a bug.
 
+## A view of our own (testing the camera, 2026-11-30)
+
+`Runtime::set_view_offset(yaw, pitch, x, y, dolly)`: every frame shown is the scene replayed (`gx::Streams`) with
+each whole matrix loaded in a position mode (the camera, its copies, what the game made with the camera in it:
+billboards) followed by a view-space transform (`gx::apply_view`): a turn by yaw and pitch about the point the game's
+camera looks at (straight ahead at the view depth of what is drawn in the middle of the picture, taken when the view
+is turned on), then a move. What is multiplied onto those matrices follows; what the game draws in the view itself
+(identity loads) stays on the screen. Works at 60 fps, in Free mode (`render_between`) and without interpolation.
+PC keys on the numpad (README); scripts: `<frame> view yaw pitch x y dolly`. In Free mode a script's `shot` now takes
+the frame last shown. Limits: the game draws only what its own camera sees (turned far, the edges are empty: the
+clear colour) and reads the stylus with its own camera. The ground for the transitions between shots and the
+cinematic bars and depth of field that come next.
+
 ## History
 
 - 2026-10-12: project created from ph-recomp; config imported from zeldaret/st; hooks matched; DS Protect hooks;

@@ -342,6 +342,7 @@ ntr::VideoSettings video_for(const Settings& s) {
 // ---- --input-script: scripted input and screenshots for unattended tests --------------------------------------------
 //   <frame> press A+Up [frames]   <frame> touch x,y [frames]   <frame> blow [frames]   <frame> shot file.png
 //   <frame> savestate N   <frame> loadstate N   <frame> quit
+//   <frame> view yaw pitch x y dolly   (testing the camera: a view of our own, Runtime::set_view_offset; all 0: off)
 struct ScriptStep {
     uint64_t frame = 0, frames = 4;
     uint32_t buttons = 0;
@@ -349,6 +350,8 @@ struct ScriptStep {
     std::string shot;
     bool quit = false;
     bool blow = false;  // the microphone hears blowing
+    bool view = false;  // view yaw pitch x y dolly
+    std::array<double, 5> camera{};
     int save_slot = 0, load_slot = 0;  // savestate N / loadstate N
 };
 
@@ -386,6 +389,10 @@ bool load_script(const fs::path& p, std::vector<ScriptStep>& out, std::string& e
             if (!(ss >> slot) || slot < 1 || slot > kSlots)
                 return error = p.string() + ":" + std::to_string(n) + ": " + cmd + " needs a slot 1-12", false;
             (cmd == "savestate" ? s.save_slot : s.load_slot) = slot;
+        } else if (cmd == "view") {
+            s.view = true;
+            for (double& v : s.camera)
+                if (!(ss >> v)) return error = p.string() + ":" + std::to_string(n) + ": view needs yaw pitch x y dolly", false;
         } else if (cmd == "shot") {
             std::getline(ss >> std::ws, s.shot);
         } else if (cmd == "press" || cmd == "touch") {
@@ -427,6 +434,10 @@ struct Shared {
     std::atomic<int> stick_x{0}, stick_y{0};  // where it is, -1000..1000 (y down)
     // Widescreen as drawn: the extra pixels each side of the wide screen (0: none), and its layer (0 top, 1 bottom).
     std::atomic<int> wide_extra{0}, wide_layer{1};
+    // Testing the camera (the numpad, or a script's view step): the view of our own asked for, yaw, pitch, x, y,
+    // dolly (Runtime::set_view_offset). Main thread and script -> game thread.
+    std::mutex camera_mutex;
+    std::array<double, 5> camera{};
     std::mutex hud_mutex;  // the HUD clusters moved to the edges in the frame shown (st::to_ds)
     std::array<st::HudMove, 32> hud{};
     int hud_count = 0;
@@ -560,6 +571,10 @@ public:
                 if (!st.shot.empty()) shot(st.shot);
                 if (st.save_slot) s_.state_save = st.save_slot;
                 if (st.load_slot) s_.state_load = st.load_slot;
+                if (st.view) {
+                    std::lock_guard<std::mutex> lock(s_.camera_mutex);
+                    s_.camera = st.camera;
+                }
             }
             if (f >= st.frame && f < st.frame + st.frames) {
                 held |= st.buttons;
@@ -577,6 +592,17 @@ public:
         if (const int slot = s_.state_save.exchange(0)) start_save(slot);
         if (const int slot = s_.state_load.exchange(0)) start_load(slot);
         train_touch(live, touching, tx, ty);
+        {
+            std::array<double, 5> c;
+            {
+                std::lock_guard<std::mutex> lock(s_.camera_mutex);
+                c = s_.camera;
+            }
+            if (c != camera_sent_) {
+                camera_sent_ = c;
+                rt_->set_view_offset(c[0], c[1], c[2], c[3], c[4]);
+            }
+        }
         ntr::set_mic_blow(blow);
         ntr::set_mic_sample(blow_sample);
         rt_->set_buttons(held, pressed);
@@ -718,6 +744,8 @@ private:
 
     // Both screens of the frame being shown, stacked (at the renderer's resolution).
     void screens(std::vector<uint32_t>& pixels, int& w, int& h) {
+        // (Free: the frame last shown, blended to its moment, rather than the emulated one.)
+        if (gl_ && free_ && have_shown_ && gl_->read_screens(shown_, pixels, w, h)) return;
         if (gl_ && have_last_ && gl_->read_screens(last_, pixels, w, h)) return;
         std::lock_guard<std::mutex> lock(s_.frame_mutex);
         pixels = s_.frame;
@@ -1012,9 +1040,12 @@ private:
                 ntr::Frame f = last_;
                 f.gl_texture = tex;
                 draw(f);
+                shown_ = f;
             } else {
                 draw(last_);
+                shown_ = last_;
             }
+            have_shown_ = true;
             if (pace_finish_) gl_->finish();  // (debugging: wait for the swap itself)
             if (pace_log_) {
                 const auto ms = [&](clock::time_point p) { return std::chrono::duration<double, std::milli>(p - pace_t0_).count(); };
@@ -1035,6 +1066,9 @@ private:
         if (!on) SDL_GL_SetSwapInterval(0);
         else if (!SDL_GL_SetSwapInterval(-1)) SDL_GL_SetSwapInterval(1);
     }
+    ntr::Frame shown_{};       // Free: the frame last shown (its texture is valid until the next one is drawn)
+    bool have_shown_ = false;
+    std::array<double, 5> camera_sent_{};  // (the view of our own last given to the runtime)
     bool vsync_on_ = false;
     // Debugging: ST_PACE_TRACE=<file> logs every frame shown in Free mode (emulated frame, when its work began and when
     // the swap returned, its planned moment and the emulated frame's, x, blended, swap-paced; milliseconds) and each
@@ -1841,6 +1875,27 @@ int main(int argc, char** argv) {
 
         // Buttons held (the keyboard's only while the menu is closed), fast-forward on the ` key.
         const bool* keys = SDL_GetKeyboardState(nullptr);
+        // Testing the camera, on the numpad (menu closed): 4 / 6 turn about what the camera looks at, 8 / 2 tilt,
+        // 7 / 9 closer / farther, 1 / 3 left / right, - / + down / up, 5 back to the game's view.
+        {
+            static uint64_t last_ns = SDL_GetTicksNS();
+            const uint64_t now_ns = SDL_GetTicksNS();
+            const double dt = std::min(0.1, double(now_ns - last_ns) / 1e9);
+            last_ns = now_ns;
+            if (!menu_open) {
+                const auto axis = [&](SDL_Scancode minus, SDL_Scancode plus) {
+                    return (keys[plus] ? 1.0 : 0.0) - (keys[minus] ? 1.0 : 0.0);
+                };
+                std::lock_guard<std::mutex> lock(shared.camera_mutex);
+                auto& c = shared.camera;
+                c[0] += 90 * dt * axis(SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_6);
+                c[1] = std::clamp(c[1] + 60 * dt * axis(SDL_SCANCODE_KP_2, SDL_SCANCODE_KP_8), -80.0, 80.0);
+                c[2] += 8 * dt * axis(SDL_SCANCODE_KP_3, SDL_SCANCODE_KP_1);
+                c[3] += 8 * dt * axis(SDL_SCANCODE_KP_PLUS, SDL_SCANCODE_KP_MINUS);
+                c[4] += 12 * dt * axis(SDL_SCANCODE_KP_9, SDL_SCANCODE_KP_7);
+                if (keys[SDL_SCANCODE_KP_5]) c = {};
+            }
+        }
         shared.held = (menu_open ? 0u : keyboard_buttons()) | gamepad_buttons(pad, settings.stick) | st::pad::held.load();
         // The analog stick: the gamepad's left stick or the phone's on-screen one, whichever is pushed farther.
         if (const int want = st::pad::stick_mode.exchange(-1); want >= 0) settings.stick = want != 0;

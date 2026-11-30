@@ -431,6 +431,20 @@ void test_billboard_stays_in_the_world() {
     CHECK(near(int32_t(param(out, 0x17, 1, 11)) / 4096.0, want_z, 0.01));
 }
 
+void test_apply_view() {
+    // A view of our own: the camera (and the objects after it) followed by a turn of 90 degrees and a move.
+    auto s = scene(0, {{1, 0x1000}});
+    const double rot[3][3] = {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}};
+    const double move[3] = {1, 2, 3};
+    ntr::gx::apply_view(s, rot, move);
+    CHECK(int32_t(param(s, 0x17, 0, 0)) == 0);        // the camera's x row turned
+    CHECK(int32_t(param(s, 0x17, 0, 2)) == -0x1000);
+    CHECK(int32_t(param(s, 0x17, 0, 9)) == 0x1000);   // its translation moved
+    CHECK(int32_t(param(s, 0x17, 0, 10)) == 0x2000);
+    CHECK(int32_t(param(s, 0x17, 0, 11)) == 0x3000);
+    CHECK(param(s, 0x1C, 0) == 0x1000);              // what is multiplied onto it is the game's
+}
+
 void test_identical_scenes() {
     const auto a = scene(0x1000, {{1, 0x1000}});
     auto out = a;
@@ -462,6 +476,7 @@ int main() {
     test_camera_copies();
     test_camera_copy_not_aligned();
     test_billboard_stays_in_the_world();
+    test_apply_view();
     test_identical_scenes();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

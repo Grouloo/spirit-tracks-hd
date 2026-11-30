@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
+#include <string>
 #include <cstdlib>
 #include <utility>
 
@@ -164,7 +166,7 @@ void Streams::trace_sprites(const char* what, const uint16_t* old, const uint16_
 }
 
 void Streams::on_command(uint8_t op, uint32_t param) {
-    if (current_.entries.empty() && (check || interpolate || display_rate)) save_state(g_, current_.start);
+    if (current_.entries.empty() && (check || interpolate || display_rate || view_.on())) save_state(g_, current_.start);
     current_.entries.push_back({op, param});
     if (op != 0x50) return;
     // (The flush itself has not run yet; everything before it has.)
@@ -199,7 +201,11 @@ void Streams::on_vblank(bool flushed) {
         if (!flushed) restore_real();
         restore_pending_ = false;
     }
-    if (done_.empty()) return;
+    if (done_.empty()) {
+        // A view of our own: the scene on screen, seen from it, this frame too.
+        if (view_.on() && !display_rate && have_prev_ && prev_flushed_ && !flushed && !prev_.start.empty()) replay_viewed(prev_);
+        return;
+    }
     Scene scene = std::move(done_.back());
     const size_t flushes = done_.size();
     done_.clear();
@@ -222,6 +228,7 @@ void Streams::on_vblank(bool flushed) {
         }
         if (flushed && check && !scene.start.empty()) check_replay(scene);
         else if (flushed && interpolate && !scene.start.empty()) interpolate_scene(prev_, scene);
+        else if (flushed && view_.on() && !display_rate && !scene.start.empty()) replay_viewed(scene);
     }
     if (want_older()) {
         oldest_ = std::move(older_);
@@ -312,6 +319,7 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
                      prev.swap != scene.swap ? "the other screen's scene" : gap < 2 ? "one frame after the last" : "a long gap",
                      gap);
     if (gap < 2 || gap > 4 || prev.swap != scene.swap) {
+        if (view_.on()) replay_viewed(scene);
         ++not_interpolated_;
         return;
     }
@@ -345,7 +353,7 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
         ++not_interpolated_;
         return;
     }
-    replay(scene, entries);
+    replay(scene, viewed(entries));
     ++interpolated_;
     // This frame's sprites, which the game writes after this VBlank, at the same moment (Streams::oam_hook).
     if (prev.has_oam) {
@@ -376,7 +384,7 @@ uint32_t Streams::render_between(double x, const std::function<uint32_t()>& rend
                 std::fputs(trace_blend(older_.entries, prev_.entries, entries, double(int(since / gap * kDen)) / kDen, why, 2).c_str(), trace_);
         }
         if (!b.cut && b.blended) {
-            replay(prev_, entries);
+            replay(prev_, viewed(entries));
             // The sprites with it: from the older scene's to the ones on screen now (the latest scene's).
             between_oam_on_ = older_.has_oam;
             if (between_oam_on_) {
@@ -396,10 +404,57 @@ uint32_t Streams::render_between(double x, const std::function<uint32_t()>& rend
     }
     // Nothing to blend (a cut, a long gap, or the scene fully shown): the latest scene as it is. From the frame after
     // it arrived, that is what the emulated frame shows (the DS composites the 3D rendered during the frame before).
+    if (view_.on() && !prev_.start.empty()) {  // (from a view of our own: replayed)
+        replay_viewed(prev_);
+        out = render();
+        restore_real();
+        restore_pending_ = false;
+        g_.RenderFrameIdentical = identical;
+        return out;
+    }
     if (vblanks_ > prev_.vblank) return 0;
     g_.RenderFrameIdentical = false;
     out = render();
     g_.RenderFrameIdentical = identical;
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A view of our own
+
+void Streams::set_view(const View& v) {
+    if (v.on() && !view_.on()) {
+        // Turned on: turn about what is in the middle of the picture now.
+        view_depth_ = have_prev_ ? middle_depth_of(prev_.entries) : std::nan("");
+        if (std::isnan(view_depth_)) view_depth_ = -12;
+        log("view: on, turning about the point %.1f units ahead\n", -view_depth_);
+    } else if (!v.on() && view_.on()) {
+        log("view: the game's own\n");
+    }
+    view_ = v;
+}
+
+std::vector<Entry> Streams::viewed(const std::vector<Entry>& e) {
+    std::vector<Entry> out = e;
+    if (!view_.on()) return out;
+    const double k = 3.14159265358979323846 / 180;
+    const double cy = std::cos(view_.yaw * k), sy = std::sin(view_.yaw * k);
+    const double cp = std::cos(view_.pitch * k), sp = std::sin(view_.pitch * k);
+    // Row vectors: yaw about the view's y axis, then pitch about its x axis.
+    const double ry[3][3] = {{cy, 0, -sy}, {0, 1, 0}, {sy, 0, cy}};
+    const double rx[3][3] = {{1, 0, 0}, {0, cp, sp}, {0, -sp, cp}};
+    double rot[3][3] = {};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            for (int m = 0; m < 3; m++) rot[i][j] += ry[i][m] * rx[m][j];
+    // About the point looked at, p = (0, 0, depth): v' = (v - p) rot + p + offset.
+    const double p[3] = {0, 0, view_depth_};
+    double move[3] = {view_.x, view_.y, view_.dolly};
+    for (int c = 0; c < 3; c++) {
+        move[c] += p[c];
+        for (int m = 0; m < 3; m++) move[c] -= p[m] * rot[m][c];
+    }
+    apply_view(out, rot, move);
     return out;
 }
 

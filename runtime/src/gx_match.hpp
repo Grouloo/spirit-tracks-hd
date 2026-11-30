@@ -78,6 +78,14 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
             std::vector<char>* why = nullptr, const std::vector<Entry>* older = nullptr,
             const std::vector<size_t>* a_to_older = nullptr);
 
+// A view of our own (testing the camera): every whole matrix loaded in a position mode (the camera, its copies,
+// whatever the game made with the camera in it) is followed by the view-space affine transform `rot` (3x3, rows) and
+// `move` (a point p is then drawn at (p M) rot + move). What is multiplied onto them follows; what the game draws in
+// the view itself (an identity load: some particles) stays on the screen.
+void apply_view(std::vector<Entry>& e, const double rot[3][3], const double move[3]);
+// The view depth of what is drawn in the middle of the picture (the train, Link), or NaN.
+double middle_depth_of(const std::vector<Entry>& e);
+
 // Where each entry of `b` is in `a` (SIZE_MAX where nothing matches): the same index for the same opcodes, else
 // through the matched chunks.
 std::vector<size_t> entry_map(const std::vector<Entry>& a, const std::vector<Entry>& b);

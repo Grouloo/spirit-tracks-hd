@@ -996,6 +996,31 @@ double middle_depth(const std::vector<Entry>& e) {
 
 }  // namespace
 
+double middle_depth_of(const std::vector<Entry>& e) { return middle_depth(e); }
+
+void apply_view(std::vector<Entry>& e, const double rot[3][3], const double move[3]) {
+    const auto fx = [](double v) { return uint32_t(int32_t(std::clamp(std::round(v * 4096.0), -2147483648.0, 2147483647.0))); };
+    uint32_t mode = 0;
+    for (size_t i = 0; i < e.size(); i += entry_count(e[i].op)) {
+        const uint8_t op = e[i].op;
+        if (op == 0x10) mode = e[i].param & 3;
+        if ((op != 0x16 && op != 0x17) || (mode != 1 && mode != 2) || i + size_t(entry_count(op)) > e.size()) continue;
+        const int cols = op == 0x16 ? 4 : 3;
+        double m[4][4] = {};
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < cols; c++) m[r][c] = int32_t(e[i + size_t(r * cols + c)].param) / 4096.0;
+        if (cols == 3) m[3][3] = 1;
+        for (int r = 0; r < 4; r++) {
+            double out[3];
+            for (int c = 0; c < 3; c++) {
+                out[c] = m[r][3] * move[c];
+                for (int k = 0; k < 3; k++) out[c] += m[r][k] * rot[k][c];
+            }
+            for (int c = 0; c < 3; c++) e[i + size_t(r * cols + c)].param = fx(out[c]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Which chunks are the same object (chunk_pairs)
 

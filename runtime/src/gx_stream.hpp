@@ -64,6 +64,16 @@ public:
     // Logs the statistics every 60 frames.
     void report(uint64_t frame);
 
+    // A view of our own (testing the camera): the game's view turned by `yaw` and `pitch` (degrees) about the point it
+    // looks at (straight ahead at the depth of what is in the middle of the picture, taken when the view is turned
+    // on), then moved by x, y and `dolly` (units, in the view; dolly towards what it looks at). All 0: the game's own.
+    // Every frame shown is the scene replayed with it, interpolated or not.
+    struct View {
+        double yaw = 0, pitch = 0, x = 0, y = 0, dolly = 0;
+        bool on() const { return yaw != 0 || pitch != 0 || x != 0 || y != 0 || dolly != 0; }
+    };
+    void set_view(const View& v);
+
 private:
     static void command_hook(void* self, uint8_t op, uint32_t param);
     static void oam_hook(void* self, int engine, uint16_t* oam);
@@ -82,6 +92,8 @@ private:
     // keeping the rest of the engine's state as it was. restore_real() brings back the real render list.
     void replay(const Scene& scene, const std::vector<Entry>& entries);
     void restore_real();
+    std::vector<Entry> viewed(const std::vector<Entry>& e);  // `e` seen from view_ (as it is when off)
+    void replay_viewed(const Scene& scene) { replay(scene, viewed(scene.entries)); }
 
     melonDS::GPU3D& g_;
     Scene current_, prev_, older_, oldest_;  // older_: the scene before prev_, oldest_ the one before that
@@ -117,6 +129,8 @@ private:
     int interpolated_ = 0, not_interpolated_ = 0, cuts_ = 0, snapped_ = 0, sprites_moved_ = 0;
     double replay_ms_ = 0;
     std::FILE* trace_ = nullptr;
+    View view_;
+    double view_depth_ = 0;  // the depth turned about (set when the view is turned on)
     std::vector<double> trace_out_;  // where the last blended frame drew each draw of its scene (trace_blend)
     uint64_t trace_out_vblank_ = 0;  // that scene's VBlank (0: none)
     uint64_t older_vblank_ = 0;      // the VBlank of the scene before the last one blended
