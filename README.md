@@ -6,6 +6,10 @@ time instead of emulated; the rest of the DS comes from [melonDS](https://github
 sister project of [phantom-hourglass-recomp](https://github.com/dguillot-gh/phantom-hourglass-recomp): the same engine,
 program and Android app, set up for Spirit Tracks.
 
+https://discord.gg/P3nqgTarW - discord link here
+
+For anyone who wants to join. 
+
 > **No game data is included.** You build the game from your own dump. Please don't share the builds you make: the
 > game folder and the APK contain the game.
 
@@ -33,6 +37,8 @@ program and Android app, set up for Spirit Tracks.
   time): both screens are shown joined, wide and without the gap between them, and back to the usual layout after
 - HD text: dialogue, choices and labels drawn with a vector font at the screen's own resolution, kept with save states
   (from Phantom Hourglass Recomp, by chouette-cc)
+- 3D textures (OpenGL renderer): the DS's pixels, smooth, sharp, or xBR (the texels' edges redrawn as smooth lines,
+  like an emulator's xBRZ texture filter)
 - Sharp or smooth filtering; the DS's shape or stretched
 
 **Play**
@@ -56,6 +62,9 @@ program and Android app, set up for Spirit Tracks.
   screens, hold it to move it, pinch it to resize it, or hide it with the MAP button. It moves above dialogue boxes and
   hides in cutscenes.
 - Movable on-screen controls, portrait mode with both screens like a DS held open
+- Dual-screen handhelds (AYN Thor, Ayaneo Pocket DS, a dual-screen add-on) or a TV: one DS screen on each display
+  (on by default when a second display exists; ≡ menu → Display or the start screen's Settings: *Dual screen*,
+  *Second display shows*, *Touch screen* for the AYN Thor). Phones with one screen are unchanged. Not yet tried on such a device.
 - 120 Hz (or 60 Hz) display mode and Android's performance hint, for a steady 60 fps
 
 ### PC and phone: what differs
@@ -72,6 +81,7 @@ are tried on a phone first, so the PC column can lag behind; this table is kept 
 | D-pad controls and the analog stick | Keyboard arrows, a gamepad's D-pad or left stick | On-screen pad and stick, or a gamepad |
 | Stylus | Mouse | Touch |
 | Screens | One screen (Tab / F2 swaps), or both side by side (menu: Screen) | One screen, the other as a **minimap** in the corner; both in portrait |
+| Second display (dual-screen handhelds, a TV) | No | One screen on each display (≡ → Display); untested on a device |
 | Minimap | No (yet) | Yes: tap to swap, hold to move, pinch to resize, MAP hides it |
 | Microphone / blow, lid | Hold M / C | MIC, BLOW and LID buttons |
 | Movable on-screen controls | No (not needed) | Yes ("Move and resize controls") |
@@ -137,6 +147,31 @@ D-pad + QoL patch v0.9c; see [What you need](#what-you-need)).
 
 `SHA256SUMS.txt` in each release has the files' checksums. The version and commit are shown on the start screen
 (Android) and in the window title and menu (Windows).
+
+## The launcher, changing the ROM, starting over (Windows)
+
+After the first build, `SpiritTracks.exe` opens a launcher before the game. The game page has **CONTINUE** (where you last quit) or
+**PLAY**, and **Start game** (from the title screen). The cog opens Settings, which has two tabs. **Display** holds the
+main settings: screen, renderer, resolution, 3D textures, widescreen, fullscreen and HD text. The in-game menu (F1 or
+Esc) has the rest. **Game files** has **Change ROM...** (pick another dump: the game is built again from it, saves
+kept), **Rebuild game** (from the kept ROM) and **Open folder** (the data folder). The X quits. Mouse, keyboard
+(arrows, Enter, Esc) and gamepad (D-pad, A, B, shoulder buttons) all work. `--no-launcher` starts the game straight away; `--setup` builds again from the command line.
+
+Everything lives in the data folder (the launcher's Settings, **Game files**, **Open folder** opens it):
+
+- `%APPDATA%\ST-Recomp\SpiritTracks` (paste it into Explorer's address bar), or
+- `data\` next to the exe when a file named `portable.txt` is next to it (a portable copy, e.g. on a USB stick).
+
+| Folder / file | What it is | Starting over |
+|---|---|---|
+| `game\` | the game built from your ROM (`st_game.dll`, `st_game.id`) | delete: it is built again at the next start |
+| `rom\` | the copy of your ROM it was built from (`bkie.nds`) | delete to be asked for a ROM again |
+| `saves\` | your in-game save (`bkie.sav`) | **keep** |
+| `states\` | save states and the Continue state | keep (delete only to drop them) |
+| `settings.ini` | settings | delete to go back to the defaults |
+
+To start over with a different ROM by hand: close the game, delete `game\` and `rom\`, start `SpiritTracks.exe` and select
+the new dump. Your saves stay.
 
 ## Quick start: build it yourself
 
@@ -231,6 +266,8 @@ same place (the train leaving a station) into a camera move of 0.7 s; fades to s
 and "Depth of field" (Off / Cutscenes / Always, both in cutscenes by default) add black bars to the 3D (under the
 text and the HUD) and blur what is nearer or farther than the middle of the picture (OpenGL renderer).
 
+**Gamepad (PC):** Start taps the game's Menu button (on the touch screen), Select + Start opens the menu, L3 swaps the screen shown, R3 blows into the microphone. In the menu: D-pad, A to choose, B to close, L / R for the settings' categories (Display, Graphics, Game, Dev), Select for the next page.
+
 **Android:** touch is the stylus. The small buttons are the menu (≡), TOP (the top screen), ⟳ (portrait), MAP (the
 minimap), MIC, BLOW and LID. The menu has the renderer, widescreen, HD text, save states, the analog stick and
 "Move and resize controls".
@@ -245,7 +282,17 @@ list).
 
 Known issues and the devices it's been tested on are in [TESTING.md](TESTING.md).
 
-Found a bug? [Open an issue](../../issues) and include:
+Found a bug? The quickest way is **Report a bug**: in the PC launcher's settings (Game files) or the in-game menu
+(F1 / Esc), on the phone in the launcher or the game's ≡ menu. It writes one text file with the app version, the ROM's
+release and SHA-1 (never the ROM itself), your system and GPU, your settings, the game build's logs and the end of the
+program's log.
+
+- **PC:** the file (`bug-report-<date>.txt`) is saved in the data folder (`%APPDATA%\ST-Recomp\SpiritTracks`, or `data\` beside the
+  program with `portable.txt`), the folder opens, and so does a GitHub "new issue" page with a short summary filled in:
+  describe what happened and drag the file into it. The program's own log is `log.txt` in the same folder.
+- **Phone:** the share sheet opens with the file attached: send it by email, Discord, Drive, or post it on GitHub.
+
+Or [open an issue](../../issues) yourself and include:
 
 - **Where:** PC or phone, with the phone model
 - **Settings:** renderer (Software, OpenGL or Compute), resolution, widescreen, HD text on or off

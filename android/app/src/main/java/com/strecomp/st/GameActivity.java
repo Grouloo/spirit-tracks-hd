@@ -26,6 +26,10 @@ public class GameActivity extends SDLActivity {
     private DsPad pad;
     private StMenu menu;
     private FpsBadge fps;
+    private DualDisplay dual;  // one DS screen on a second display (dual-screen handhelds)
+
+    /** The second display (the menu's setting). */
+    DualDisplay dualDisplay() { return dual; }
 
     @Override
     protected String[] getLibraries() {
@@ -59,9 +63,9 @@ public class GameActivity extends SDLActivity {
         if (hardware && prefs.getBoolean("wide", false)) args.add("--wide");
         if (hardware && prefs.getInt("wide_mode", 1) == 2) args.add("--wide21");
         if (hardware && prefs.getInt("wide_mode", 1) == 3) args.add("--wide1610");
-        final String[] textures = {"pixels", "smooth", "sharp"};
+        final String[] textures = {"pixels", "smooth", "sharp", "xbr"};
         args.add("--textures");
-        args.add(textures[Math.max(0, Math.min(2, prefs.getInt("textures", 0)))]);
+        args.add(textures[Math.max(0, Math.min(3, prefs.getInt("textures", 0)))]);
         args.add("--fixes");
         args.add("0");
         if (prefs.getBoolean("hd_text", false)) args.add("--hd-text");
@@ -159,7 +163,20 @@ public class GameActivity extends SDLActivity {
         pad.setWide(wideMode);
         StInput.nativeSetWide(wideMode);
         if (portrait()) pad.setScreen(StInput.SCREEN_BOTH);
+        dual = new DualDisplay(this, prefs);
         hideSystemBars();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (dual != null) dual.start();
+    }
+
+    @Override
+    protected void onStop() {
+        if (dual != null) dual.stop();  // (before SDL lets its own surface go)
+        super.onStop();
     }
 
     @Override

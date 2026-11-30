@@ -52,6 +52,11 @@ public final class StInput {
     /** The picture stretched over the whole screen (on), or at the DS's shape with bars beside it (off). */
     public static native void nativeSetStretch(boolean on);
 
+    /** Developer option, for testing only: the game runs as fast as it can (no 60 fps limit) and without sound.
+     *  Not saved: every start of the app is paced again (unpacedOn mirrors it for the menu). */
+    public static native void nativeSetUnpaced(boolean on);
+    static boolean unpacedOn;
+
     /** Save states: save to slot 1-12 (at the next moment the game allows, within a frame or two), or load one. The
      *  files are files/states/slot-NN.state, .png (both screens) and .txt (when). */
     public static native void nativeSaveState(int slot);
@@ -68,7 +73,8 @@ public final class StInput {
 
     public static native boolean nativeComputeFailed();
 
-    /** The 3D's textures with the GPU renderer: 0 the DS's pixels, 1 smooth, 2 sharp (crisp, soft only between texels). */
+    /** The 3D's textures with the GPU renderer: 0 the DS's pixels, 1 smooth, 2 sharp (crisp, soft only between texels),
+     *  3 xBR (the texels' edges redrawn as lines). */
     public static native void nativeSetTextures(int mode);
 
     /** Widescreen mode: 0 off, 1 16:9, 2 21:9. */
@@ -79,6 +85,19 @@ public final class StInput {
 
     /** The analog stick moves Link (on: the on-screen stick and a controller's left stick), or the D-pad does. */
     public static native void nativeSetStickMode(boolean on);
+
+    /** The second display's surface (DualDisplay), or null when it goes: null returns once the game no longer
+     *  draws into the old one. */
+    public static native void nativeSetSecondWindow(android.view.Surface surface, int width, int height);
+
+    /** Which screen the second display shows: SCREEN_TOUCH or SCREEN_TOP. */
+    public static native void nativeSetSecondShows(int screen);
+
+    /** A line for the program's log (log.txt): the displays found, for testers' bug reports. */
+    public static native void nativeSecondLog(String line);
+
+    /** A finger on the second display, in its surface's pixels: the stylus when it shows the touch screen. */
+    public static native void nativeSecondTouch(float x, float y, boolean down);
 
     /** Continue: write the resume state (files/states/resume.state, .png, .txt) now, before quitting. */
     public static native void nativeRequestResume();

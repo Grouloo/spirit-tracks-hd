@@ -17,8 +17,9 @@
 //
 //   SpiritTracks.exe <rom.nds> [--save-file F] [--data-dir D] [--input-script S] [--exit-after-frames N]
 //                        [--fullscreen] [--unpaced] [--module M] [--read-only-save] [--renderer software|compute|opengl]
-//                        [--scale 2|4|6|8] [--continue] [--wide] [--wide21] [--wide1610] [--textures pixels|smooth|sharp]
-//                        [--fixes 0-3] [--hd-text] [--language auto|en|fr|de|it|es]
+//                        [--scale 2|4|6|8] [--continue] [--wide] [--wide21] [--wide1610] [--textures pixels|smooth|sharp|xbr]
+//                        [--fixes 0-3] [--hd-text] [--language auto|en|fr|de|it|es] [--setup] [--no-launcher]
+// PC release builds (ST_PC_SETUP) open the launcher first (pc_launcher.cpp), unless a test, --continue or --no-launcher.
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>  // (SDL's Android activity calls SDL_main in libmain.so)
@@ -46,10 +47,12 @@
 
 #include "game_module.hpp"
 #include "layout.hpp"
+#include "log_file.hpp"
 #include "ntr/rom.hpp"
 #include "ntr/runtime.hpp"
 #include "pad_input.hpp"
 #include "perf_hint.hpp"
+#include "second_display.hpp"
 #ifdef ST_PC_CLANG
 #include "pc_optimizer.hpp"
 #endif
@@ -64,11 +67,13 @@
 #include "png.hpp"
 #include "gl_present.hpp"
 #ifndef __ANDROID__
+#include "bug_report.hpp"
 #include "menu.hpp"
 #ifdef ST_PC_SETUP
 #include <thread>
 
 #include "game_builder.hpp"
+#include "pc_launcher.hpp"
 #include "embedded_toolchain.hpp"
 #ifdef _WIN32
 namespace st { std::string win_pick_rom(std::string& error); std::string win_exe_path(); }  // win_pick.cpp
@@ -104,6 +109,7 @@ std::atomic<bool> compute_failed{false};
 std::atomic<bool> resume_done{false};
 std::atomic<int> wide_mode{-1};
 std::atomic<int> hd_text{-1};
+std::atomic<bool> unpaced{false};  // developer option (testing only): no frame limit
 std::atomic<int> map_x{0}, map_y{0}, map_w{0}, map_h{0};
 std::atomic<bool> map_hidden{false};
 std::atomic<int> map_dy{0};
@@ -125,6 +131,9 @@ constexpr int kSlots = 12;  // save state slots
 constexpr int kWideExtra = 43;  // widescreen (a test): 256 + 2 x 43 = 342 pixels across 192, about 16:9
 constexpr int kUltraWideExtra = 96;  // 256 + 2 x 96 = 448 pixels across 192, 21:9
 constexpr int kWide1610Extra = 26;  // 256 + 2 x 26 = 308 pixels across 192, 16:10 (Steam Deck, tablets)
+// Spirit Tracks's Menu button on the touch screen (DS pixels, the HUD's bottom band, at the right): a gamepad's
+// Start taps it, since the game opens its menu only by touch (issue #24).
+constexpr int kMenuButtonX = 236, kMenuButtonY = 182;
 constexpr int kResumeSlot = 99;  // the state written at quit, for Continue (resume.*)
 constexpr uint64_t kResumeStaleFrames = 1800;  // a cartridge save after this much play makes the resume state old
 
@@ -249,7 +258,7 @@ struct Settings {
     bool stick = false;   // the analog stick moves Link (a gamepad's left stick, the phone's on-screen stick)
     bool wide = false;    // widescreen, 16:9 (a test; GPU and Compute renderers)
     int wide_mode = 1;    // 1: 16:9, 2: 21:9, 3: 16:10
-    int textures = 0;     // the 3D's textures with the GPU renderer: 0 the DS's pixels, 1 smooth, 2 sharp
+    int textures = 0;     // the 3D's textures with the GPU renderer: 0 the DS's pixels, 1 smooth, 2 sharp, 3 xBR
     int fixes = 0;        // 3D fixes, bits: 1 fewer seams (GPU renderer's better polygons), 2 stable textures (no warp)
     bool hd_text = false; // render OBJ dialogue text with an embedded vector TrueType font
     int interp = 0;       // the game's 30 fps 3D blended between its frames: 0 off, 1 at 60 fps, 2 free (display_fps)
@@ -281,7 +290,7 @@ Settings load_settings(const fs::path& p) {
         else if (k == "stick") s.stick = v == "1";
         else if (k == "wide") s.wide = v == "1";
         else if (k == "wide_mode") s.wide_mode = std::clamp(std::atoi(v.c_str()), 1, 3);
-        else if (k == "textures") s.textures = std::clamp(std::atoi(v.c_str()), 0, 2);
+        else if (k == "textures") s.textures = std::clamp(std::atoi(v.c_str()), 0, 3);
         else if (k == "fixes") s.fixes = std::clamp(std::atoi(v.c_str()), 0, 3);
         else if (k == "hd_text") s.hd_text = v == "1";
         else if (k == "interp") s.interp = std::clamp(std::atoi(v.c_str()), 0, 2);
@@ -340,7 +349,8 @@ ntr::VideoSettings video_for(const Settings& s) {
     v.hud_sides = v.hud_edges;       // (as Phantom Hourglass: a HUD piece moved out keeps its place under a dialogue box,
                                      // the bands' clusters go to their side, a bar sliding out stays with the Menu button)
     v.texture_smoothing = s.textures == 1 ? ntr::TextureSmoothing::Smooth
-                          : s.textures == 2 ? ntr::TextureSmoothing::Sharp : ntr::TextureSmoothing::Off;
+                          : s.textures == 2 ? ntr::TextureSmoothing::Sharp
+                          : s.textures == 3 ? ntr::TextureSmoothing::Xbr : ntr::TextureSmoothing::Off;
     v.better_polygons = (s.fixes & 1) != 0;  // (seams between polygons in upscaled 3D)
     v.stable_textures = (s.fixes & 2) != 0;  // (textures the DS bends with the view, smeared)
     v.interpolate = s.gpu && s.interp > 0;
@@ -466,6 +476,7 @@ struct Shared {
     bool menu_open = false;
     int menu_selected = 0;
     int menu_page = 0;
+    int menu_category = 0;
     bool video_dirty = false;
     std::atomic<bool> gpu_failed{false};  // the GPU renderer could not start
     std::atomic<bool> compute_failed{false};  // the compute renderer was asked for and cannot run (the OpenGL one does)
@@ -654,7 +665,10 @@ public:
             }
         }
         if (s_.paused.load()) {  // (Android: the window's surface goes in the background)
-            if (gl_) gl_->release();
+            if (gl_) {
+                st::second::release();  // (Java may take its window away while the game waits: it does not wait for us)
+                gl_->release();
+            }
             while (s_.paused.load() && !s_.quit.load()) SDL_Delay(50);
             if (gl_ && !gl_->acquire()) {
                 std::string error;
@@ -673,7 +687,7 @@ public:
     }
 
     void on_audio(const int16_t* samples, size_t frames) override {
-        if (!audio_ || unpaced_ || s_.fast_forward.load()) return;
+        if (!audio_ || unpaced_ || st::pad::unpaced.load() || s_.fast_forward.load()) return;
         // Keep at most ~100 ms queued: if the output falls behind (a hitch), drop rather than lag.
         if (SDL_GetAudioStreamQueued(audio_) > 48000 * 4 / 10) return;
         SDL_PutAudioStreamData(audio_, samples, int(frames * 2 * sizeof(int16_t)));
@@ -789,13 +803,14 @@ private:
     void draw(const ntr::Frame& frame, bool count_game_frame = true) {
         Settings view;
         bool menu_open, video_dirty;
-        int selected, page;
+        int selected, page, category = 0;
         {
             std::lock_guard<std::mutex> lock(s_.view_mutex);
             view = s_.view;
             menu_open = s_.menu_open;
             selected = s_.menu_selected;
             page = s_.menu_page;
+            category = s_.menu_category;
             (void)selected, (void)page;
             video_dirty = s_.video_dirty;
             s_.video_dirty = false;
@@ -844,7 +859,6 @@ private:
 
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(window_, &w, &h);
-        gl_->begin(w, h);
         s_.wide_extra = extra;
         s_.wide_layer = dual_3d_ ? 2 : frame.wide_layer;
         std::array<st::HudMove, 32> frame_hud{};
@@ -859,8 +873,27 @@ private:
                 frame_hud[size_t(i)] = s_.hud[size_t(i)];
             }
         }
-        const st::Views v =
-            st::compute_views(float(w), float(h), view.layout, view.stretch, extra, dual_3d_ ? 2 : frame.wide_layer);
+        // A second display (dual-screen handhelds, second_display.hpp): one screen there, the other in the window,
+        // whatever the layout asked for. Drawn first, into its own EGL surface; then SDL's window is current again.
+        st::Views v;
+        int second_w = 0, second_h = 0;
+        const bool two_displays = st::second::begin(second_w, second_h);
+        if (two_displays) {
+            const st::DualViews d = st::compute_views_dual(float(w), float(h), float(second_w), float(second_h),
+                                                           st::second::layer(), view.stretch, extra,
+                                                           dual_3d_ ? 2 : frame.wide_layer);
+            v = d.views;
+            const int sl = d.second_layer;
+            gl_->begin(second_w, second_h);
+            gl_->screen(frame, sl, d.second, view.smooth, extra > 0, layer_held(sl));
+            const bool hud_here = extra > 0 && frame.wide_layer == sl;
+            gl_->draw_hd_text(sl, d.second, layer_wide(sl) ? extra : 0, hud_here ? frame_hud.data() : nullptr,
+                              hud_here ? frame_hud_count : 0);
+            st::second::end();
+        } else {
+            v = st::compute_views(float(w), float(h), view.layout, view.stretch, extra, dual_3d_ ? 2 : frame.wide_layer);
+        }
+        gl_->begin(w, h);
         if (v.top_shown) {
             gl_->screen(frame, 0, v.top, view.smooth, extra > 0, layer_held(0));
             const bool hud_top = extra > 0 && frame.wide_layer == 0;
@@ -885,8 +918,8 @@ private:
                             (s_.held.load() & (ntr::KeyUp | ntr::KeyDown | ntr::KeyLeft | ntr::KeyRight)) != 0;
         map_input_quiet_ = moving ? 0 : std::min(map_input_quiet_ + 1, 1000);
         const bool map_off = frame.hud_absent >= 30 && map_input_quiet_ >= 60;
-        st::pad::map_hidden.store(map_off || dual_3d_);  // (two-screen 3D: both screens are shown, joined)
-        if (v.top_shown != v.bottom_shown && st::pad::map_w.load() > 0 && st::pad::map_h.load() > 0 && !map_off) {
+        st::pad::map_hidden.store(map_off || dual_3d_ || two_displays);  // (two displays: each shows its screen)  // (two-screen 3D: both screens are shown, joined)
+        if (v.top_shown != v.bottom_shown && !two_displays && st::pad::map_w.load() > 0 && st::pad::map_h.load() > 0 && !map_off) {
             const int layer = v.top_shown ? 1 : 0;
             const int layer_extra = layer_wide(layer) ? extra : 0;
             const float aspect = (256.0f + 2.0f * float(layer_extra)) / 192.0f;
@@ -967,6 +1000,7 @@ private:
             st::Menu menu;
             menu.open = true;
             menu.page = page;
+            menu.category = category;
             menu.selected = selected;
             st::MenuState ms{view.layout, view.gpu, view.scale, view.smooth, view.fps, view.fullscreen, s_.gpu_failed.load(),
                              view.slot, times_};
@@ -986,6 +1020,7 @@ private:
             ms.smooth_cuts = view.smooth_cuts;
             ms.cinema_bars = view.cinema_bars;
             ms.cinema_dof = view.cinema_dof;
+            ms.unpaced = st::pad::unpaced.load();
             ms.language = view.language;
             ms.europe = s_.europe;
             const int layer = view.layout == Layout::Top ? 0 : 1;  // the screen the player looks at
@@ -998,7 +1033,8 @@ private:
         gl_->end();
     }
 
-    // Runs at the DS's 59.83 frames a second (unless unpaced or fast-forwarding).
+    // Runs at the DS's 59.83 frames a second (unless unpaced, by --unpaced or the menu's developer option, or
+    // fast-forwarding).
     void pace() {
         using clock = std::chrono::steady_clock;
         const auto now = clock::now();
@@ -1011,7 +1047,7 @@ private:
         if (pace_log_ && work_start_.time_since_epoch().count() != 0)
             std::fprintf(pace_log_, "E %llu %.3f\n", (unsigned long long)frames_,
                          std::chrono::duration<double, std::milli>(now - work_start_).count());
-        if (unpaced_ || s_.fast_forward.load()) {
+        if (unpaced_ || st::pad::unpaced.load() || s_.fast_forward.load()) {
             set_vsync(false);
             if (show) draw(last_);
             next_ = now;
@@ -1197,6 +1233,7 @@ int SDLCALL game_thread(void* p) {
     const bool have_gl = gl.init(a->window, error);
     if (have_gl) {
         std::fprintf(stderr, "video: OpenGL %s%s\n", gl.version().c_str(), gl.gpu_ok() ? "" : " (no GPU renderer)");
+        st::log::set_gpu("OpenGL " + gl.version() + (gl.gpu_ok() ? "" : " (no GPU renderer)"));
         a->host->set_gl(&gl);
         if (!gl.gpu_ok()) a->options.video = ntr::VideoSettings{}, a->shared->gpu_failed = true;
         a->shared->gl_display = 1;
@@ -1204,6 +1241,7 @@ int SDLCALL game_thread(void* p) {
 #ifdef __ANDROID__
         // The main thread draws the software renderer's frames with SDL's renderer instead.
         std::fprintf(stderr, "video: %s: the phone's fallback display, software renderer\n", error.c_str());
+        st::log::set_gpu("no OpenGL ES 3: " + error);
         a->options.video = ntr::VideoSettings{};
         a->shared->gpu_failed = true;
         a->shared->gl_display = -1;
@@ -1221,7 +1259,10 @@ int SDLCALL game_thread(void* p) {
         a->shared->exit_code = rt->run();
         // (rt is destroyed here, on this thread: the GPU renderer's resources need the context)
     }
-    if (have_gl) gl.shutdown();
+    if (have_gl) {
+        st::second::release();
+        gl.shutdown();
+    }
     a->shared->game_done = true;
     return 0;
 }
@@ -1306,6 +1347,14 @@ void error_box(const std::string& text, SDL_Window* window = nullptr) {
     std::fprintf(stderr, "%s\n", text.c_str());
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kTitle, text.c_str(), window);
 }
+
+#ifndef __ANDROID__
+// The renderer chosen, in short, for a bug report ("Compute 4x").
+std::string renderer_text(const Settings& s) {
+    const char* const renderers[] = {"Software", "Compute", "OpenGL"};
+    return std::string(renderers[!s.gpu ? 0 : s.compute ? 1 : 2]) + " " + std::to_string(s.gpu ? s.scale : 1) + "x";
+}
+#endif
 
 #ifdef ST_PC_SETUP
 // ---- first-run setup (PC): the player's ROM → st_game.dll in the data folder, built here (game_builder.cpp) ----
@@ -1452,6 +1501,165 @@ bool first_run_setup(const fs::path& base, const fs::path& data_dir, fs::path& r
     std::fprintf(stderr, "setup: game built in %.1f s\n", double(SDL_GetTicks() - start) / 1000.0);
     return true;
 }
+
+// ---- the launcher (PC): Continue / Start game, Change ROM, Rebuild game, Open data folder and the main settings ----
+
+// Whether `path` is a Spirit Tracks dump this program can build; else `why` says what it is.
+bool supported_rom(const fs::path& path, std::string& why) {
+    const std::vector<uint8_t> rom = read_file(path);
+    if (rom.empty()) return why = "Cannot read " + path.string(), false;
+    const ntr::KnownRom* known = ntr::find_known_rom(ntr::sha1(rom));
+    if (!known) known = ntr::find_known_rom(rom);  // (a patched ROM, by CRC-32 and size)
+    if (known && known->supported && st::select_release(known->game_code)) return true;
+    why = path.string() + " is not a supported Spirit Tracks dump (USA: clean, D-pad, or D-pad + QoL).\nSHA-1 " +
+          ntr::to_hex(ntr::sha1(rom));
+    return false;
+}
+
+// The ROM kept in the data folder after setup (rom/bkie.nds); "" when none.
+fs::path kept_rom(const fs::path& data_dir) {
+    std::error_code ec;
+    return fs::exists(data_dir / "rom" / "bkie.nds", ec) ? data_dir / "rom" / "bkie.nds" : fs::path();
+}
+
+// "Report a bug" in the launcher (before the game starts): the ROM kept, if there is one, and the settings.
+void launcher_bug_report(const fs::path& data_dir, const fs::path& rom, const Settings& s) {
+    st::BugReportInfo info{data_dir, "none", "(no ROM yet)", "-", renderer_text(s)};
+    if (!rom.empty()) {
+        const std::vector<uint8_t> bytes = read_file(rom);
+        const ntr::Sha1Digest digest = ntr::sha1(bytes);
+        const ntr::KnownRom* k = ntr::find_known_rom(digest);
+        if (!k) k = ntr::find_known_rom(bytes);  // (a patched ROM, by CRC-32 and size)
+        info.rom_sha1 = ntr::to_hex(digest);
+        info.rom_code = k ? k->game_code
+                          : bytes.size() >= 16 ? std::string(reinterpret_cast<const char*>(&bytes[12]), 4) : "?";
+        info.rom_release = k ? k->description : "(not a known dump)";
+    }
+    std::string error;
+    const fs::path report = st::write_bug_report(info, error);
+    if (!report.empty()) st::open_bug_report(report, info, error);
+    if (!error.empty()) error_box(error);
+}
+
+std::string mib(uintmax_t bytes) { return std::to_string((bytes + (1u << 19)) >> 20) + " MB"; }
+
+std::string u8_string(const fs::path& p) {
+    const auto s = p.u8string();
+    return std::string(s.begin(), s.end());
+}
+
+// 0: quit, 1: start the game, 2: continue from the resume state. `rom_path` becomes the ROM the game was built from
+// when the player builds again here; game/st_game.id is written after each build (removed when one fails, so the
+// next start builds again). Saves, save states and settings stay.
+int run_launcher(const fs::path& base, const fs::path& data_dir, fs::path& rom_path, const fs::path& module, const fs::path& id_path,
+                 const std::string& exe_id) {
+    const fs::path settings_path = data_dir / "settings.ini";
+    Settings s = load_settings(settings_path);
+    st::launcher::Window win(kTitle, st::kHdFontData, st::kHdFontSize);
+    if (!win.ok()) return 1;  // (no window for it: straight into the game, as before)
+    const auto build = [&](fs::path rom) {
+        std::error_code ec;
+        win.hide();
+        if (first_run_setup(base, data_dir, rom, module)) {
+            rom_path = rom;
+            if (!exe_id.empty()) std::ofstream(id_path) << exe_id << '\n';
+        } else {
+            fs::remove(id_path, ec);
+        }
+        win.show();
+    };
+    for (;;) {
+        std::error_code ec;
+        st::launcher::View v;
+        v.app_name = "Spirit Tracks Recomp";
+        v.short_name = "ST";
+        v.series = "THE LEGEND OF ZELDA";
+        v.title = "Spirit Tracks";
+#ifdef ST_BUILD_LABEL
+        v.version = ST_BUILD_LABEL;
+#endif
+        v.art = 1;  // (railway tracks)
+        v.accent = 0xF97316;
+        const fs::path rom = rom_path.empty() ? kept_rom(data_dir) : rom_path;
+        const std::string name = u8_string(rom.filename());
+        if (!rom.empty()) v.rom_line = name + (name == "bkie.nds" ? " (USA), " : ", ") + mib(fs::file_size(rom, ec));
+        std::string built_id;
+        if (std::ifstream f(id_path); f) std::getline(f, built_id);
+        v.can_play = fs::exists(module, ec) && (exe_id.empty() || built_id == exe_id);
+        v.game_line = v.can_play ? "Built for this version, " + mib(fs::file_size(module, ec))
+                                 : "Not built for this version yet: Rebuild game";
+        v.data_dir = u8_string(data_dir);
+        v.resume_time = resume_time(data_dir / "states");
+        const bool gl = s.gpu && !s.compute;  // (texture filtering: the OpenGL renderer only)
+        constexpr int kWideModes[] = {0, 3, 1, 2};  // the Widescreen row: 4:3 (off), 16:10, 16:9, 21:9
+        int wide = 0;
+        for (int i = 1; i < 4; i++)
+            if (s.wide && s.gpu && kWideModes[i] == s.wide_mode) wide = i;
+        int res = 1;
+        for (int i = 0; i < 4; i++)
+            if (kScales[i] == s.scale) res = i;
+        v.options = {
+            {"Screen", {"Touch", "Top", "Both"}, int(s.layout), {true, true, true}},
+            {"Renderer", {"Software", "Compute", "OpenGL"}, !s.gpu ? 0 : s.compute ? 1 : 2, {true, true, true}},
+            {"Resolution", {"2x", "4x", "6x", "8x"}, res, {s.gpu, s.gpu, s.gpu, s.gpu}},
+            {"3D textures", {"Pixels", "Smooth", "Sharp", "xBR"}, gl ? s.textures : 0, {true, gl, gl, gl}},
+            {"Widescreen", {"4:3", "16:10", "16:9", "21:9"}, wide, {true, s.gpu, s.gpu, s.gpu}},
+            {"Fullscreen", {"Off", "On"}, s.fullscreen ? 1 : 0, {true, true}},
+            {"HD text", {"Off", "On"}, s.hd_text ? 1 : 0, {true, true}},
+            // Developer option, for testing only (gameplay bugs may happen; not saved): no 60 fps limit, no sound.
+            {"Developer (testing only)", {"60 fps", "Unpaced"}, st::pad::unpaced.load() ? 1 : 0, {true, true}},
+        };
+        switch (win.run(v)) {
+            case st::launcher::Action::Quit: return 0;
+            case st::launcher::Action::Play: return 1;
+            case st::launcher::Action::Continue: return 2;
+            case st::launcher::Action::Rebuild: {
+                const fs::path from = kept_rom(data_dir);
+                build(from.empty() ? rom_path : from);  // (none at all: the setup asks for one)
+                break;
+            }
+            case st::launcher::Action::ChangeRom: {
+                const fs::path picked = pick_rom_file();
+                std::string why;
+                if (picked.empty()) break;
+                if (!supported_rom(picked, why)) {
+                    error_box(why);
+                    break;
+                }
+                build(picked);
+                break;
+            }
+            case st::launcher::Action::OpenFolder: {
+                fs::create_directories(data_dir, ec);
+                const auto u8 = fs::absolute(data_dir, ec).generic_u8string();
+                const std::string url = "file:///" + std::string(u8.begin(), u8.end());
+                if (!SDL_OpenURL(url.c_str())) error_box("Cannot open " + url + ": " + SDL_GetError());
+                break;
+            }
+            case st::launcher::Action::ReportBug: launcher_bug_report(data_dir, rom, s); break;
+            case st::launcher::Action::Changed: {
+                const int c = v.options[size_t(win.changed_option)].chosen;
+                switch (win.changed_option) {
+                    case 0: s.layout = Layout(c); break;
+                    case 1: s.gpu = c >= 1, s.compute = c == 1; break;
+                    case 2: s.scale = kScales[c]; break;
+                    case 3: s.textures = c; break;
+                    case 4:
+                        s.wide = c != 0;
+                        if (c) s.wide_mode = kWideModes[c];
+                        break;
+                    case 5: s.fullscreen = c == 1; break;
+                    case 6: s.hd_text = c == 1; break;
+                    case 7: st::pad::unpaced = c == 1; break;  // (not saved: the next start is paced)
+                    default: break;
+                }
+                save_settings(settings_path, s);
+                break;
+            }
+            default: break;
+        }
+    }
+}
 #endif
 
 }  // namespace
@@ -1461,7 +1669,7 @@ int main(int argc, char** argv) {
     fs::path rom_path, save_path, data_dir, script_path, module_path = st::default_module_path();
     uint64_t exit_after = 0;
     bool fullscreen_arg = false, unpaced = false, read_only_save = false, continue_arg = false, wide_arg = false, wide21_arg = false, wide1610_arg = false;
-    bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, interp_free_arg = false, no_vsync_arg = false, no_smooth_cuts_arg = false, gx_probe_arg = false, setup_arg = false;
+    bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, interp_free_arg = false, no_vsync_arg = false, no_smooth_cuts_arg = false, gx_probe_arg = false, setup_arg = false, no_launcher_arg = false;
     uint64_t gx_dump_arg = 0;
     std::string cinema_arg;
     int display_fps_arg = -1;
@@ -1496,6 +1704,7 @@ int main(int argc, char** argv) {
         else if (a == "--display-fps" && has) display_fps_arg = std::atoi(argv[++i]);
         else if (a == "--gx-probe") gx_probe_arg = true;  // (with --interp: how many scenes are blended, per second)
         else if (a == "--gx-dump" && has) gx_dump_arg = std::strtoull(argv[++i], nullptr, 10);  // (gx_scene.txt)
+        else if (a == "--no-launcher") no_launcher_arg = true;
         else if (a == "--setup") setup_arg = true;  // (PC: build the game again from the kept ROM, or a new one)
         else if (a == "--language" && has) {
             language_arg = parse_language(argv[++i]);
@@ -1531,6 +1740,11 @@ int main(int argc, char** argv) {
             SDL_free(pref);
         }
     }
+    // Everything printed from here on also goes to <data>/log.txt (log_file.hpp), for bug reports.
+    if (!testing) {
+        st::log::start(data_dir);
+        std::fprintf(stderr, "%s, %s\n", kTitle, SDL_GetPlatform());
+    }
 #ifdef __ANDROID__
     // A shell APK (built with -PstShell) carries no game: the recompiled game is copied beside the ROM instead
     // (game/libst_game.so in the app's files), so a change to the program needs only the small APK reinstalled. A
@@ -1561,6 +1775,12 @@ int main(int argc, char** argv) {
             if (rom_path.empty() && fs::exists(base / "rom" / "bkie.nds", ec)) rom_path = base / "rom" / "bkie.nds";
             if (!first_run_setup(base, data_dir, rom_path, module_path)) return 0;
             if (!exe_id.empty()) std::ofstream(id_path) << exe_id << '\n';
+        }
+        // The launcher (Change ROM, Rebuild game, settings) before the game; scripted tests and --continue skip it.
+        if (!testing && !continue_arg && !no_launcher_arg) {
+            const int chosen = run_launcher(base, data_dir, rom_path, module_path, id_path, exe_id);
+            if (chosen == 0) return 0;
+            continue_arg = chosen == 2;
         }
     }
 #endif
@@ -1605,6 +1825,7 @@ int main(int argc, char** argv) {
     if (textures_arg == "pixels") settings.textures = 0;
     else if (textures_arg == "smooth") settings.textures = 1;
     else if (textures_arg == "sharp") settings.textures = 2;
+    else if (textures_arg == "xbr") settings.textures = 3;
     if (fixes_arg >= 0 && fixes_arg <= 3) settings.fixes = fixes_arg;
     if (hd_text_arg) settings.hd_text = true;
     if (interp_arg) settings.interp = 1;
@@ -1702,6 +1923,17 @@ int main(int argc, char** argv) {
 
     // ---- main loop: events, input, the menu, saving (and on Android, drawing) ----
     SDL_Gamepad* pad = nullptr;
+    // Opens the first connected pad. Called at the start too: a pad that was already plugged in sent its "added"
+    // event before this loop ran (on PC the launcher, which runs first, took it and closed its pads), so waiting
+    // for that event left the pad dead until it was reconnected.
+    auto open_first_pad = [&] {
+        int count = 0;
+        if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
+            if (count > 0) pad = SDL_OpenGamepad(ids[0]);
+            SDL_free(ids);
+        }
+    };
+    open_first_pad();
     auto flush_save = [&] {
         std::vector<uint8_t> data;
         {
@@ -1740,6 +1972,7 @@ int main(int argc, char** argv) {
         shared.menu_open = menu.open;
         shared.menu_selected = menu.selected;
         shared.menu_page = menu.page;
+        shared.menu_category = menu.category;
         menu_open = menu.open;
 #endif
         if (video) shared.video_dirty = true;
@@ -1769,6 +2002,7 @@ int main(int argc, char** argv) {
         ms.smooth_cuts = settings.smooth_cuts;
         ms.cinema_bars = settings.cinema_bars;
         ms.cinema_dof = settings.cinema_dof;
+        ms.unpaced = st::pad::unpaced.load();
         ms.language = settings.language;
         ms.europe = is_europe;
         return ms;
@@ -1796,6 +2030,7 @@ int main(int argc, char** argv) {
         settings.cinema_dof = ms.cinema_dof;
         settings.compute = ms.compute;
         settings.language = ms.language;
+        st::pad::unpaced = ms.unpaced;  // (not saved: every start is paced again)
         if (ms.hd_text != settings.hd_text) {
             settings.hd_text = ms.hd_text;
             st::set_hd_text_enabled(settings.hd_text);
@@ -1816,6 +2051,21 @@ int main(int argc, char** argv) {
             shared.state_load = kResumeSlot;
             menu.open = false;
         }
+        if (r == st::MenuResult::ReportBug) {
+            // The report file in the data folder, then the folder and GitHub's new-issue page (the browser over a
+            // windowed game).
+            if (!testing) save_settings(settings_path, settings);
+            st::BugReportInfo info{data_dir, known->game_code, known->description, rom_sha1, renderer_text(settings)};
+            std::string report_error;
+            const fs::path report = st::write_bug_report(info, report_error);
+            if (!report.empty()) {
+                if (settings.fullscreen) set_fullscreen(false);
+                menu.open = false;
+                st::open_bug_report(report, info, report_error);
+            }
+            if (!report_error.empty()) error_box(report_error, window);
+            else shared.say("Bug report saved: attach " + report.filename().string() + " to the GitHub page", 8000);
+        }
         publish(video);
     };
 #endif
@@ -1824,6 +2074,7 @@ int main(int argc, char** argv) {
     // The finger on the touch screen (phones, touch PCs): the first one down is the stylus.
     SDL_FingerID finger = 0;
     bool finger_down = false;
+    int menu_tap = 0;  // a gamepad's Start: main-loop turns left of a tap on the game's Menu button
     float finger_x = 0, finger_y = 0;  // window pixels
     std::vector<uint32_t> pixels(size_t(kW) * kH * 2);
     while (!shared.game_done) {
@@ -1862,9 +2113,56 @@ int main(int argc, char** argv) {
                     if (!pad) pad = SDL_OpenGamepad(e.gdevice.which);
                     break;
                 case SDL_EVENT_GAMEPAD_REMOVED:
-                    if (pad && SDL_GetGamepadID(pad) == e.gdevice.which) SDL_CloseGamepad(pad), pad = nullptr;
+                    if (pad && SDL_GetGamepadID(pad) == e.gdevice.which) {
+                        SDL_CloseGamepad(pad), pad = nullptr;
+                        open_first_pad();  // another pad still connected takes over
+                    }
                     break;
-                case SDL_EVENT_GAMEPAD_BUTTON_DOWN: shared.pressed |= pad_button_bit(e.gbutton.button); break;
+                case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+                    const int b = e.gbutton.button;
+#ifndef __ANDROID__
+                    // Select + Start, either one first: opens or closes this menu (issue #24).
+                    const bool combo = pad && ((b == SDL_GAMEPAD_BUTTON_START && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK)) ||
+                                               (b == SDL_GAMEPAD_BUTTON_BACK && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START)));
+                    if (combo && !testing) {
+                        menu.open = !menu.open;
+                        publish(false);
+                        break;
+                    }
+                    if (menu.open) {  // the gamepad drives the menu as the keyboard does
+                        SDL_Scancode k = SDL_SCANCODE_UNKNOWN;
+                        switch (b) {
+                            case SDL_GAMEPAD_BUTTON_DPAD_UP: k = SDL_SCANCODE_UP; break;
+                            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: k = SDL_SCANCODE_DOWN; break;
+                            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: k = SDL_SCANCODE_LEFT; break;
+                            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: k = SDL_SCANCODE_RIGHT; break;
+                            case SDL_GAMEPAD_BUTTON_EAST: k = SDL_SCANCODE_RETURN; break;    // A (by position)
+                            case SDL_GAMEPAD_BUTTON_SOUTH:                                   // B
+                            case SDL_GAMEPAD_BUTTON_START: k = SDL_SCANCODE_ESCAPE; break;
+                            case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: k = SDL_SCANCODE_PAGEUP; break;    // category
+                            case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: k = SDL_SCANCODE_PAGEDOWN; break;
+                            case SDL_GAMEPAD_BUTTON_BACK: k = SDL_SCANCODE_TAB; break;       // next page
+                            case SDL_GAMEPAD_BUTTON_NORTH: k = SDL_SCANCODE_S; break;        // save states: save
+                            case SDL_GAMEPAD_BUTTON_WEST: k = SDL_SCANCODE_L; break;         // ...load
+                            default: break;
+                        }
+                        if (k != SDL_SCANCODE_UNKNOWN) {
+                            st::MenuState ms = menu_state();
+                            menu_done(ms, menu.key(k, ms));
+                        }
+                        break;
+                    }
+                    if (b == SDL_GAMEPAD_BUTTON_LEFT_STICK && !testing) {  // L3: swap the screen shown (issue #28)
+                        settings.layout = settings.layout == Layout::Top ? Layout::Bottom : Layout::Top;
+                        publish(false);
+                        break;
+                    }
+                    // Start: also a tap on the game's Menu button, which is on the touch screen (issue #24).
+                    if (b == SDL_GAMEPAD_BUTTON_START && !testing) menu_tap = 6;
+#endif
+                    shared.pressed |= pad_button_bit(b);
+                    break;
+                }
 #ifndef __ANDROID__
                 case SDL_EVENT_MOUSE_BUTTON_DOWN:
                     if (testing) break;  // (a test run's input is its script's alone)
@@ -1941,7 +2239,7 @@ int main(int argc, char** argv) {
                 if (keys[SDL_SCANCODE_KP_5]) c = {};
             }
         }
-        shared.held = (menu_open ? 0u : keyboard_buttons()) | gamepad_buttons(pad, settings.stick) | st::pad::held.load();
+        shared.held = (menu_open ? 0u : keyboard_buttons() | gamepad_buttons(pad, settings.stick)) | st::pad::held.load();
         // The analog stick: the gamepad's left stick or the phone's on-screen one, whichever is pushed farther.
         if (const int want = st::pad::stick_mode.exchange(-1); want >= 0) settings.stick = want != 0;
         shared.stick_on = settings.stick && !menu_open;
@@ -1990,7 +2288,7 @@ int main(int argc, char** argv) {
             if (settings.wide != on || (on && settings.wide_mode != mode))
                 settings.wide = on, settings.wide_mode = mode, changed = video = true;
         }
-        if (const int want = st::pad::textures.exchange(-1); want >= 0 && want <= 2 && want != settings.textures)
+        if (const int want = st::pad::textures.exchange(-1); want >= 0 && want <= 3 && want != settings.textures)
             settings.textures = want, changed = video = true;
         if (const int want = st::pad::fixes.exchange(-1); want >= 0 && want <= 3 && want != settings.fixes)
             settings.fixes = want, changed = video = true;
@@ -2021,10 +2319,25 @@ int main(int argc, char** argv) {
         mx *= density, my *= density;  // (window coordinates to pixels)
         if (finger_down && !menu_open) down = true, mx = finger_x, my = finger_y;
         const int wide_extra = settings.wide ? shared.wide_extra.load() : 0, wide_layer = shared.wide_layer.load();
-        const st::Views views =
-            st::compute_views(float(win_pw), float(win_ph), settings.layout, settings.stretch, wide_extra, wide_layer);
+        st::Views views;
+        st::Rect touch_rect;  // the touch screen where the stylus is on it
+        bool on_touch = false;
+        if (st::second::active()) {  // (two displays: as the game thread laid them out)
+            int sw = 0, sh = 0;
+            st::second::size(sw, sh);
+            const st::DualViews d = st::compute_views_dual(float(win_pw), float(win_ph), float(sw), float(sh),
+                                                           st::second::layer(), settings.stretch, wide_extra, wide_layer);
+            views = d.views;
+            float sx = 0, sy = 0;  // a finger on the second display, when it shows the touch screen (the AYN Thor)
+            if (d.second_layer == 1 && !menu_open && st::second::finger(sx, sy) && d.second.w > 0 && d.second.contains(sx, sy))
+                on_touch = true, touch_rect = d.second, mx = sx, my = sy;
+        } else {
+            views = st::compute_views(float(win_pw), float(win_ph), settings.layout, settings.stretch, wide_extra, wide_layer);
+        }
+        if (!on_touch && down && views.bottom_shown && views.bottom.contains(mx, my) && views.bottom.w > 0)
+            on_touch = true, touch_rect = views.bottom;
         bool touching = false;
-        if (down && views.bottom_shown && views.bottom.contains(mx, my) && views.bottom.w > 0) {
+        if (on_touch) {
             touching = true;
             int tx = 0, ty = 0;
             std::array<st::HudMove, 32> hud{};
@@ -2034,9 +2347,15 @@ int main(int argc, char** argv) {
                 hud = shared.hud;
                 hud_count = shared.hud_count;
             }
-            st::to_ds(views.bottom, wide_layer != 0 ? wide_extra : 0, mx, my, tx, ty, hud.data(), hud_count);
+            st::to_ds(touch_rect, wide_layer != 0 ? wide_extra : 0, mx, my, tx, ty, hud.data(), hud_count);
             shared.touch_x = tx;
             shared.touch_y = ty;
+        }
+        if (menu_tap > 0 && !menu_open) {  // a gamepad's Start: the stylus on the game's Menu button for a moment
+            menu_tap--;
+            touching = true;
+            shared.touch_x = kMenuButtonX;
+            shared.touch_y = kMenuButtonY;
         }
         shared.touching = touching;
 
