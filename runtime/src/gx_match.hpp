@@ -33,6 +33,7 @@ bool same_opcodes(const std::vector<Entry>& a, const std::vector<Entry>& b);
 // object drawn in two scenes gets the same key even when its matrices (or vertices) moved.
 struct Chunk {
     uint64_t key = 0;
+    uint64_t shape = 0;  // the key without the textures and palettes: the same object with another texture
     size_t first = 0, entries = 0;
 };
 std::vector<Chunk> chunks(const std::vector<Entry>& e);
@@ -40,6 +41,11 @@ std::vector<Chunk> chunks(const std::vector<Entry>& e);
 // Chunks of `a` and `b` that line up: the longest common subsequence of their keys (weighted by size), as pairs of
 // indices. Empty when the scenes are too large to align.
 std::vector<std::pair<size_t, size_t>> align(const std::vector<Chunk>& a, const std::vector<Chunk>& b);
+
+// The chunks blended: the aligned ones of the same size, and between two of them, chunks of the same shape and size in
+// order (an object whose texture or palette changed between the scenes: Link blinking), which
+// were otherwise drawn as in the new scene, a scene ahead of the rest.
+std::vector<std::pair<size_t, size_t>> matched_chunks(const std::vector<Chunk>& a, const std::vector<Chunk>& b);
 
 // Blends the matrix parameters of `out` (a copy of `b`) back towards `a` by (den - num) / den, where the two streams
 // match (the same opcodes, or aligned chunks). Object matrices (position mode) have their 3x3 part blended as a
@@ -61,7 +67,13 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
 // first vertex of every BEGIN_VTXS to the screen (256 x 192) in each, and reports in text the draws whose blended
 // position is further than `threshold` pixels from where a straight line from `a` to `b` puts it at `t`, with the
 // matrix commands that made their position matrix (and `why` for each), plus a one-line summary.
+// Smoothness (60 fps, every scene two frames after the last, each shown blended halfway then as it is): with
+// `prev_out`, where the previous blended frame drew each draw of `a` (x, y per entry index, NaN for none), each draw's
+// four frames in a row (the previous blend, `a`, this blend, `b`) should take steps of the same size: a "smooth" line
+// gives how far they are from it (the change in step, in screen pixels: 0.1 is a tenth of a pixel), and the draws
+// worst at it. `this_out` gets where this blend drew each draw of `b`, for the next call.
 std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<Entry>& out,
-                        double t, const std::vector<char>& why, double threshold);
+                        double t, const std::vector<char>& why, double threshold,
+                        const std::vector<double>* prev_out = nullptr, std::vector<double>* this_out = nullptr);
 
 }  // namespace ntr::gx

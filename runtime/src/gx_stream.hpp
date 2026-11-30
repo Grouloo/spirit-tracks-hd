@@ -113,6 +113,9 @@ private:
     int interpolated_ = 0, not_interpolated_ = 0, cuts_ = 0, snapped_ = 0, sprites_moved_ = 0;
     double replay_ms_ = 0;
     std::FILE* trace_ = nullptr;
+    std::vector<double> trace_out_;  // where the last blended frame drew each draw of its scene (trace_blend)
+    uint64_t trace_out_vblank_ = 0;  // that scene's VBlank (0: none)
+    uint64_t older_vblank_ = 0;      // the VBlank of the scene before the last one blended
 };
 
 }  // namespace ntr::gx

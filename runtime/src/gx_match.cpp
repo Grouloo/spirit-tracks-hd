@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace ntr::gx {
@@ -36,23 +37,25 @@ int param_count(uint8_t op) {
 std::vector<Chunk> chunks(const std::vector<Entry>& e) {
     std::vector<Chunk> out;
     uint8_t prev_op = 0;
-    uint64_t h = 0;
+    uint64_t h = 0, g = 0;
     for (size_t i = 0; i < e.size();) {
         const uint8_t op = e[i].op;
         const size_t n = std::min<size_t>(entry_count(op), e.size() - i);
         const bool starts = op == 0x10 || op == 0x12 || op == 0x14 || op == 0x15 || op == 0x16 || op == 0x17;
         if (out.empty() || (starts && !is_matrix_op(prev_op))) {
-            out.push_back({0, i, 0});
-            h = 1469598103934665603ull;
+            out.push_back({0, 0, i, 0});
+            h = g = 1469598103934665603ull;
         }
-        const auto mix = [&](uint64_t v) {
-            h ^= v;
-            h *= 1099511628211ull;
+        const auto mix = [](uint64_t& x, uint64_t v) {
+            x ^= v;
+            x *= 1099511628211ull;
         };
-        mix(op);
-        if (op == 0x10 || op == 0x2A || op == 0x2B) mix(e[i].param);
-        if (op == 0x29) mix(e[i].param & 0xFFFF);  // without the alpha and polygon ID
+        mix(h, op), mix(g, op);
+        if (op == 0x10) mix(g, e[i].param);
+        if (op == 0x10 || op == 0x2A || op == 0x2B) mix(h, e[i].param);
+        if (op == 0x29) mix(h, e[i].param & 0xFFFF), mix(g, e[i].param & 0xFFFF);  // without the alpha and polygon ID
         out.back().key = h;
+        out.back().shape = g;
         out.back().entries += n;
         prev_op = op;
         i += n;
@@ -82,6 +85,29 @@ std::vector<std::pair<size_t, size_t>> align(const std::vector<Chunk>& a, const 
     }
     return out;
 }
+std::vector<std::pair<size_t, size_t>> matched_chunks(const std::vector<Chunk>& a, const std::vector<Chunk>& b) {
+    std::vector<std::pair<size_t, size_t>> out;
+    // Between aligned chunks a[i0..i1) and b[j0..j1): each of b's matched to the next of a's with its shape and size.
+    const auto gap = [&](size_t i0, size_t i1, size_t j0, size_t j1) {
+        size_t i = i0;
+        for (size_t j = j0; j < j1 && i < i1; j++)
+            for (size_t k = i; k < i1; k++)
+                if (a[k].shape == b[j].shape && a[k].entries == b[j].entries) {
+                    out.push_back({k, j});
+                    i = k + 1;
+                    break;
+                }
+    };
+    size_t pi = 0, pj = 0;
+    for (const auto& [i, j] : align(a, b)) {
+        gap(pi, i, pj, j);
+        if (a[i].entries == b[j].entries) out.push_back({i, j});
+        pi = i + 1, pj = j + 1;
+    }
+    gap(pi, a.size(), pj, b.size());
+    return out;
+}
+
 bool same_opcodes(const std::vector<Entry>& a, const std::vector<Entry>& b) {
     return a.size() == b.size() &&
            std::equal(a.begin(), a.end(), b.begin(), [](const Entry& x, const Entry& y) { return x.op == y.op; });
@@ -609,8 +635,7 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
         return {blended, snapped, false};
     }
     const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
-    for (const auto& [i, j] : align(ca, cb))
-        if (ca[i].entries == cb[j].entries) blend_range(ca[i].first, cb[j].first, cb[j].entries);
+    for (const auto& [i, j] : matched_chunks(ca, cb)) blend_range(ca[i].first, cb[j].first, cb[j].entries);
     // The copies of the camera where the streams did not line up.
     if (cam_how)
         for (size_t i = 0; i < b.size(); i += entry_count(b[i].op))
@@ -774,16 +799,16 @@ std::vector<Draw> draws(const std::vector<Entry>& e) {
 }  // namespace
 
 std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<Entry>& out,
-                        double t, const std::vector<char>& why, double threshold) {
+                        double t, const std::vector<char>& why, double threshold, const std::vector<double>* prev_out,
+                        std::vector<double>* this_out) {
     // Where each entry of `b` is in `a`: the same index for the same opcodes, else through the aligned chunks.
     std::vector<size_t> to_a(b.size(), SIZE_MAX);
     if (same_opcodes(a, b)) {
         for (size_t i = 0; i < b.size(); i++) to_a[i] = i;
     } else {
         const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
-        for (const auto& [i, j] : align(ca, cb))
-            if (ca[i].entries == cb[j].entries)
-                for (size_t k = 0; k < cb[j].entries; k++) to_a[cb[j].first + k] = ca[i].first + k;
+        for (const auto& [i, j] : matched_chunks(ca, cb))
+            for (size_t k = 0; k < cb[j].entries; k++) to_a[cb[j].first + k] = ca[i].first + k;
     }
     const std::vector<Draw> da = draws(a), db = draws(b), dout = draws(out);
     std::vector<const Draw*> a_at(a.size(), nullptr);
@@ -792,14 +817,38 @@ std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b
     char line[512];
     int total = 0, matched = 0, off = 0;
     double worst = 0;
+    if (this_out) this_out->assign(2 * b.size(), std::nan(""));
+    struct Jerk {
+        double jerk, step;
+        const Draw* d;
+        double p[4][2];
+    };
+    std::vector<Jerk> jerks;
+    const auto on_screen = [](const Draw& d) { return d.w > 0 && d.x > -60 && d.x < 316 && d.y > -20 && d.y < 212; };
     for (size_t k = 0; k < db.size() && k < dout.size(); k++) {
         const Draw& nb = db[k];
         const Draw& no = dout[k];
         ++total;
+        if (this_out && nb.index == no.index && no.w > 0) (*this_out)[2 * no.index] = no.x, (*this_out)[2 * no.index + 1] = no.y;
         if (nb.index != no.index || to_a[nb.index] == SIZE_MAX || !a_at[to_a[nb.index]]) continue;
         const Draw& na = *a_at[to_a[nb.index]];
         ++matched;
         if (na.w <= 0 || nb.w <= 0 || no.w <= 0) continue;
+        const size_t ia = to_a[nb.index];
+        if (prev_out && 2 * ia + 1 < prev_out->size() && !std::isnan((*prev_out)[2 * ia]) && on_screen(na) && on_screen(nb) &&
+            on_screen(no)) {
+            Jerk j{};
+            const double p[4][2] = {{(*prev_out)[2 * ia], (*prev_out)[2 * ia + 1]}, {na.x, na.y}, {no.x, no.y}, {nb.x, nb.y}};
+            std::memcpy(j.p, p, sizeof p);
+            for (int s = 0; s < 2; s++)
+                for (int c = 0; c < 2; c++) {
+                    const double d1 = p[s + 1][c] - p[s][c], d2 = p[s + 2][c] - p[s + 1][c];
+                    j.jerk = std::max(j.jerk, std::abs(d2 - d1));
+                    j.step = std::max(j.step, std::abs(d2));
+                }
+            j.d = &nb;
+            jerks.push_back(j);
+        }
         const double ex = na.x + (nb.x - na.x) * t, ey = na.y + (nb.y - na.y) * t;
         const double err = std::max(std::abs(no.x - ex), std::abs(no.y - ey));
         const double moved = std::max(std::abs(nb.x - na.x), std::abs(nb.y - na.y));
@@ -818,6 +867,48 @@ std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b
             text += line;
         }
         text += '\n';
+    }
+    // Animated draws (a skeleton: 4x3 multiplies on the object) change speed as their animation does; the rest is the
+    // world and whole objects, whose steps should be even unless the camera or the object accelerates.
+    const auto animated = [&](const Draw& d) {
+        for (size_t c : d.chain)
+            if (b[c].op == 0x19) return true;
+        return false;
+    };
+    for (int kind = 0; kind < 2; kind++) {
+        std::vector<double> v;
+        int over[4] = {};
+        for (const Jerk& j : jerks) {
+            if (animated(*j.d) != (kind == 1)) continue;
+            v.push_back(j.jerk);
+            over[0] += j.jerk > 0.1, over[1] += j.jerk > 0.5, over[2] += j.jerk > 1, over[3] += j.jerk > 2;
+        }
+        if (v.empty()) continue;
+        std::sort(v.begin(), v.end());
+        std::snprintf(line, sizeof line,
+                      "  smooth %s: %zu draws, change in step median %.2f px, p90 %.2f, p99 %.2f, max %.2f; over 0.1 px %d, "
+                      "0.5 px %d, 1 px %d, 2 px %d\n",
+                      kind ? "animated" : "world", v.size(), v[v.size() / 2], v[v.size() * 9 / 10], v[v.size() * 99 / 100],
+                      v.back(), over[0], over[1], over[2], over[3]);
+        text += line;
+    }
+    if (!jerks.empty()) {
+        std::sort(jerks.begin(), jerks.end(), [](const Jerk& x, const Jerk& y) { return x.jerk > y.jerk; });
+        for (size_t k = 0; k < jerks.size() && k < 5 && jerks[k].jerk > 1; k++) {
+            const Jerk& j = jerks[k];
+            std::snprintf(line, sizeof line,
+                          "  jerky @%zu tex %08x attr %08x: change %.2f step %.2f: (%.2f,%.2f) (%.2f,%.2f) [%.2f,%.2f] "
+                          "(%.2f,%.2f) | chain",
+                          j.d->index, j.d->tex, j.d->attr, j.jerk, j.step, j.p[0][0], j.p[0][1], j.p[1][0], j.p[1][1],
+                          j.p[2][0], j.p[2][1], j.p[3][0], j.p[3][1]);
+            text += line;
+            for (size_t c : j.d->chain) {
+                const char w = c < why.size() && why[c] ? why[c] : '-';
+                std::snprintf(line, sizeof line, " %02x@%zu[%c]", b[c].op, c, w);
+                text += line;
+            }
+            text += '\n';
+        }
     }
     int counts[128] = {};
     for (char c : why)

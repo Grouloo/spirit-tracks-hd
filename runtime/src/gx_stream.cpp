@@ -304,6 +304,10 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
     // the game's usual two-frame step that is the midpoint. (A one-frame step is a catch-up after a late scene, and
     // long gaps are loading or pauses: those show the real scene.)
     const int gap = int(scene.vblank - prev.vblank);
+    if (tracing() && (gap < 2 || gap > 4 || prev.swap != scene.swap))
+        std::fprintf(trace_, "vb %llu: shown as it is: %s (gap %d)\n", (unsigned long long)vblanks_,
+                     prev.swap != scene.swap ? "the other screen's scene" : gap < 2 ? "one frame after the last" : "a long gap",
+                     gap);
     if (gap < 2 || gap > 4 || prev.swap != scene.swap) {
         ++not_interpolated_;
         return;
@@ -315,7 +319,20 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
         std::fprintf(trace_, "vb %llu: blend %d/%d (gap %d): %zu params, %zu snapped%s, %s opcodes\n",
                      (unsigned long long)vblanks_, gap - 1, gap, gap, b.blended, b.snapped, b.cut ? ", CUT" : "",
                      same_opcodes(prev.entries, scene.entries) ? "same" : "different");
-        if (!b.cut) std::fputs(trace_blend(prev.entries, scene.entries, entries, double(gap - 1) / gap, why, 2).c_str(), trace_);
+        // (Smoothness needs the previous scene blended, and both two frames apart.)
+        const bool steady = gap == 2 && trace_out_vblank_ == prev.vblank && prev.vblank - older_vblank_ == 2;
+        std::vector<double> this_out;
+        if (!b.cut)
+            std::fputs(trace_blend(prev.entries, scene.entries, entries, double(gap - 1) / gap, why, 2,
+                                   steady ? &trace_out_ : nullptr, &this_out).c_str(), trace_);
+        if (b.cut || b.blended == 0) {
+            std::fprintf(trace_, "vb %llu: shown as it is: %s\n", (unsigned long long)vblanks_, b.cut ? "camera cut" : "nothing moved");
+            trace_out_vblank_ = 0;
+        } else {
+            trace_out_ = std::move(this_out);
+            trace_out_vblank_ = scene.vblank;
+        }
+        older_vblank_ = prev.vblank;
     }
     cuts_ += b.cut;
     snapped_ += int(b.snapped);

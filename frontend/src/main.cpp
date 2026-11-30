@@ -952,6 +952,9 @@ private:
         if (work_start_.time_since_epoch().count() != 0 && !s_.paused.load() && !s_.fast_forward.load())
             perf_hint_.report(std::chrono::duration_cast<std::chrono::nanoseconds>(now - work_start_).count());
         const bool show = free_ && !s_.paused.load();
+        if (pace_log_ && work_start_.time_since_epoch().count() != 0)
+            std::fprintf(pace_log_, "E %llu %.3f\n", (unsigned long long)frames_,
+                         std::chrono::duration<double, std::milli>(now - work_start_).count());
         if (unpaced_ || s_.fast_forward.load()) {
             set_vsync(false);
             if (show) draw(last_);
@@ -983,10 +986,12 @@ private:
         const int screen = std::max(30, s_.display_hz.load());
         // (With vsync, no faster than the screen: each swap would wait for a refresh, and the game with it.)
         const double hz = fps > 0 && !(vsync && fps > screen) ? double(fps) : double(screen);
-        // With vsync at the screen's own rate the swap paces the frames (each is shown at the next refresh): no wait
-        // of ours, and each frame blended to the refresh it waits for. At another rate, our clock, and the swap
-        // then shows each frame at the refresh after its moment.
-        const bool swap_paced = vsync && std::abs(hz - double(screen)) < 1.0;
+        // Frames on our own clock, at an even step, each blended to the moment it is drawn. (They were paced by the
+        // swap at the screen's own rate, the next one planned a refresh after the swap returned: but a swap returns
+        // when the driver has queued the frame, not at a refresh (in a window, under Windows' compositor, or with a
+        // variable refresh rate), and frames went out 13 then 20 ms apart, each blended to a moment up to 7 ms from
+        // when it was shown: the motion juddered. ST_PACE_SWAP=1 brings that back, to compare.)
+        const bool swap_paced = pace_swap_ && vsync && std::abs(hz - double(screen)) < 1.0;
         const auto step = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / hz));
         const auto now = clock::now();
         if (present_at_.time_since_epoch().count() == 0 || now - present_at_ > std::chrono::milliseconds(100) ||
@@ -998,7 +1003,10 @@ private:
             const auto t = clock::now();
             if (!swap_paced && present_at_ > t)
                 SDL_DelayPrecise(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(present_at_ - t).count()));
-            const double x = std::chrono::duration<double>(present_at_ - shown).count() / period;
+            const auto t0 = clock::now();
+            // (Late, after a long emulated frame: blended to now, not to the moment it was due.)
+            const auto when = swap_paced ? present_at_ : std::max(present_at_, t0);
+            const double x = std::chrono::duration<double>(when - shown).count() / period;
             const unsigned tex = rt_->render_between(std::clamp(x, 0.0, 0.999));
             if (tex) {
                 ntr::Frame f = last_;
@@ -1007,8 +1015,16 @@ private:
             } else {
                 draw(last_);
             }
+            if (pace_finish_) gl_->finish();  // (debugging: wait for the swap itself)
+            if (pace_log_) {
+                const auto ms = [&](clock::time_point p) { return std::chrono::duration<double, std::milli>(p - pace_t0_).count(); };
+                std::fprintf(pace_log_, "%llu %.3f %.3f %.3f %.3f %.4f %d %d\n", (unsigned long long)frames_, ms(t0),
+                             ms(clock::now()), ms(present_at_), ms(shown), x, tex ? 1 : 0, swap_paced ? 1 : 0);
+            }
             // (Swap-paced: the swap returned at a refresh, and the next one is a refresh later.)
             present_at_ = swap_paced ? clock::now() + step : present_at_ + step;
+            // (Fell more than a frame behind: start the clock again from now rather than hurry to catch up.)
+            if (!swap_paced && clock::now() - present_at_ > step) present_at_ = clock::now();
         }
     }
     // Vsync (smooth 3D, free): adaptive where the driver has it (a late frame is shown at once rather than a refresh
@@ -1020,6 +1036,14 @@ private:
         else if (!SDL_GL_SetSwapInterval(-1)) SDL_GL_SetSwapInterval(1);
     }
     bool vsync_on_ = false;
+    // Debugging: ST_PACE_TRACE=<file> logs every frame shown in Free mode (emulated frame, when its work began and when
+    // the swap returned, its planned moment and the emulated frame's, x, blended, swap-paced; milliseconds) and each
+    // emulated frame's work ("E <frame> <ms>"; tools/pace_report.py sums it up);
+    // ST_PACE_FINISH=1 waits for each swap to complete (glFinish).
+    std::FILE* pace_log_ = std::getenv("ST_PACE_TRACE") ? std::fopen(std::getenv("ST_PACE_TRACE"), "w") : nullptr;
+    bool pace_finish_ = std::getenv("ST_PACE_FINISH") != nullptr;
+    bool pace_swap_ = std::getenv("ST_PACE_SWAP") != nullptr;  // (the old pacing by the swap, to compare)
+    std::chrono::steady_clock::time_point pace_t0_ = std::chrono::steady_clock::now();
     bool free_ = false;  // smooth 3D, free: pace() shows the frames
     std::chrono::steady_clock::time_point present_at_{};  // when the next frame is shown
 

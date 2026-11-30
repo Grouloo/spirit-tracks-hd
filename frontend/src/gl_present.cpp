@@ -504,6 +504,8 @@ void GlPresenter::end() {
     }
 }
 
+void GlPresenter::finish() { glFinish(); }
+
 bool GlPresenter::read_screens(const ntr::Frame& frame, std::vector<uint32_t>& out, int& width, int& height) {
     if (frame.top && frame.bottom) {
         width = 256;

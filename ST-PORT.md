@@ -131,7 +131,10 @@ folder: for every blended scene, the draws whose blended position on screen is m
 line between the two scenes (`gx::trace_blend` runs the matrix stacks of both scenes and of the blend, and projects
 the first vertex of each BEGIN_VTXS), with the matrix commands that made their position and how each was blended
 (C camera, c / x a copy of it, W in the world, L as a rotation, E element-wise, S snapped, `-` not aligned); engine
-A's sprites as they are blended; and both 2D engines' BG scroll registers. Findings, fixed:
+A's sprites as they are blended; both 2D engines' BG scroll registers; the frames shown without blending and why; and
+the smoothness of the 60 fps motion: for every draw on screen over four frames in a row (the previous blend, the
+scene, this blend, the next scene), how much its step changes, in screen pixels, for the world and for animated
+(skeletal) draws apart. `python tools/gx_trace_report.py gx_trace.txt` sums it all up. Findings, fixed:
 
 - When an object comes or goes, the scenes' opcodes differ and they are matched by chunks; a chunk that holds a copy
   of the camera and changed length was left as in the new scene, so everything drawn after that copy was one scene
@@ -141,6 +144,22 @@ A's sprites as they are blended; and both 2D engines' BG scroll registers. Findi
   jump limit for objects was 16 units, about the width of the screen. It is 4 units now (the camera keeps 16).
 - Scenes with 3D on both screens (the opening) alternate screens every scene; a late scene (gap 2) blended a top
   screen's scene with a bottom screen's. Scenes for different screens are no longer blended.
+- An object whose texture changed between the scenes (Link's chunk in a trace from play, likely blinking) has another
+  chunk key and was not aligned: drawn as in the new scene, a scene ahead of the rest. Between two aligned chunks,
+  chunks of the same shape (the key without textures and palettes) and size are now matched in order.
+- A trace from play (3,200 VBlanks, 10 scenes with a turning camera): in those scenes every draw on screen was within
+  3.3 pixels of its place.
+- Smoothness, Hyrule Castle walk (365 blended scenes): the world's step changes by a median of 0.01-0.08 pixel per
+  scene, the size of the fixed-point rounding (matrices are 1/4096), so 32-bit precision is not what is seen. The
+  larger changes are the game's own motion: skeletal animation changing speed at 30 Hz (median 0.35 pixel) and
+  objects whose matrix really jumps (shown at once, as they should be).
+- Free mode's pacing (`ST_PACE_TRACE=<file>`, `python tools/pace_report.py <file>`; the platform walk, full screen,
+  this PC): paced by the swap at the screen's rate, the next frame was planned a refresh after the swap returned,
+  but the swap returns when the driver has queued the frame: frames went out 13 then 20 ms apart (median 19 ms: some
+  52 shown a second) and each was blended to a moment up to 7 ms from when it was shown (stdev 5.8 ms). Now on our
+  own clock, each blended to the moment it is drawn: 60 a second, off by a stdev of 2.0 ms. What is left: the
+  frames are drawn on the game thread, between emulated frames (5.6 ms median, 10 ms p95, 35 ms peaks), so one due
+  while a frame is emulated goes out late. Evener than that needs the frames drawn on a thread of their own.
 - Hyrule Castle's platform: the rails scroll with the ground and walls (measured on screenshots, with and without
   interpolation), about 10% faster than the castle wall behind them: parallax, not a bug.
 

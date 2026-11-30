@@ -124,6 +124,24 @@ void test_chunk_alignment() {
     CHECK(param(out, 0x1C, 2) == 0x2000);  // object 2
 }
 
+void test_texture_change_still_blends() {
+    // Object 2 changes texture (Link blinking) as object 3 appears: its chunk is not aligned, but it has the same shape
+    // and size between the same neighbours, so it still blends.
+    auto a = scene(0, {{1, 0x1000}, {2, 0x1000}, {4, 0x1000}});
+    auto b = scene(0, {{1, 0x1000}, {3, 0x5000}, {2, 0x3000}, {4, 0x1000}});
+    const auto retexture = [](std::vector<Entry>& s, uint32_t attr, uint32_t tex) {
+        for (size_t i = 0; i < s.size(); i++)
+            if (s[i].op == 0x29 && s[i].param == attr) s.insert(s.begin() + long(i) + 1, Entry{0x2A, tex});
+    };
+    retexture(a, 2, 0x111);
+    retexture(b, 2, 0x222);
+    retexture(b, 3, 0x111);
+    auto out = b;
+    ntr::gx::blend(a, b, out, 1, 2);
+    CHECK(param(out, 0x1C, 1) == 0x5000);  // the new object as it is
+    CHECK(param(out, 0x1C, 2) == 0x2000);  // object 2, halfway
+}
+
 void test_chunk_alignment_sprites() {
     // Sprites as the game draws them: each wrapped in matrix mode switches, so nothing but a mode switch separates one
     // from the next. A sprite appears before the second one, whose polygon ID and alpha change as it fades: the
@@ -361,6 +379,7 @@ int main() {
     test_teleport();
     test_chunk_alignment();
     test_chunk_alignment_sprites();
+    test_texture_change_still_blends();
     test_rotation_slerp();
     test_rotation_with_scale();
     test_rotation_snap();
