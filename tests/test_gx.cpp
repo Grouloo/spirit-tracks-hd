@@ -110,6 +110,43 @@ void test_teleport() {
     CHECK(param(out2, 0x1C, 1) == 0x1800);
 }
 
+void test_slot_reused() {
+    // A forest as Link walks: object 1's slot stood still, then moved two units (another tree took it): not blended.
+    // Object 2 was already moving that fast (an NPC running): blended.
+    const auto older = scene(0, {{1, 0x1000}, {2, 0x1000}});
+    const auto a = scene(0, {{1, 0x1000}, {2, 0x2800}});
+    const auto b = scene(0, {{1, 0x3000}, {2, 0x4000}});
+    const std::vector<size_t> map = ntr::gx::entry_map(older, a);
+    auto out = b;
+    ntr::gx::blend(a, b, out, 1, 2, nullptr, &older, &map);
+    CHECK(param(out, 0x1C, 0) == 0x3000);
+    CHECK(param(out, 0x1C, 1) == 0x3400);
+    auto plain = b;
+    ntr::gx::blend(a, b, plain, 1, 2);  // (without the scene before: both blended)
+    CHECK(param(plain, 0x1C, 0) == 0x2000);
+    // A slot that is another tree every scene: it jumped before too, by another amount.
+    const auto older2 = scene(0, {{1, 0x5000}});
+    const auto a2 = scene(0, {{1, 0x1000}});
+    const auto b2 = scene(0, {{1, 0x4000}});
+    const std::vector<size_t> map2 = ntr::gx::entry_map(older2, a2);
+    auto out2 = b2;
+    ntr::gx::blend(a2, b2, out2, 1, 2, nullptr, &older2, &map2);
+    CHECK(param(out2, 0x1C, 0) == 0x4000);
+}
+
+void test_forest_slots() {
+    // Three trees of the same model; as Link walks the first leaves and a fourth comes, and the game draws them in
+    // the same slots: each slot is the next tree. Paired by where they stand, the trees that stay do not move at all.
+    // (Object 9 first: the first object drawn shares the camera's chunk.)
+    const auto a = scene(0, {{9, 0}, {1, 0x1000}, {1, 0x2000}, {1, 0x3000}});
+    const auto b = scene(0, {{9, 0}, {1, 0x2000}, {1, 0x3000}, {1, 0x4000}});
+    auto out = b;
+    ntr::gx::blend(a, b, out, 1, 2);
+    CHECK(param(out, 0x1C, 1) == 0x2000);
+    CHECK(param(out, 0x1C, 2) == 0x3000);
+    CHECK(param(out, 0x1C, 3) == 0x4000);  // (the new tree as it is)
+}
+
 void test_chunk_alignment() {
     // An object appears between two others: the opcode sequences differ, the common objects still line up.
     const auto a = scene(0, {{1, 0x1000}, {2, 0x1000}});
@@ -291,6 +328,39 @@ void test_camera_orbit() {
     CHECK(near(yaw_of(m), 14, 0.1));
 }
 
+// A camera following a target that moves, at `yaw` about y and 10 units behind it: the target at (x, 0, 8).
+std::vector<Entry> follow_scene(double yaw, double x) {
+    auto s = turning_scene(0, 1, yaw);
+    const double r = yaw * 3.14159265358979323846 / 180, c = std::cos(r), n = std::sin(r);
+    // t = (0, 0, 10) - T R, with R rows (c, 0, -n), (0, 1, 0), (n, 0, c) and T = (x, 0, 8).
+    const double t[3] = {-(x * c + 8 * n), 0, 10 - (-x * n + 8 * c)};
+    int seen = 0;
+    for (auto& e : s)
+        if (e.op == 0x17 && seen++ >= 9) e.param = uint32_t(int32_t(std::lround(t[seen - 10] * 4096)));
+    // The train drawn where it is: a translate to it after the camera is restored.
+    for (size_t i = 0; i < s.size(); i++)
+        if (s[i].op == 0x14) {
+            const Entry tr[3] = {{0x1C, uint32_t(int32_t(std::lround(x * 4096)))}, {0x1C, 0}, {0x1C, 8 * 4096}};
+            s.insert(s.begin() + long(i) + 1, tr, tr + 3);
+            break;
+        }
+    return s;
+}
+
+void test_camera_follows_moving_target() {
+    // The train moves 2 units while the camera behind it turns 24 degrees. Halfway, the train (at its halfway point)
+    // is still dead ahead, 10 units away: the camera turned about what it looks at.
+    const auto a = follow_scene(0, 0), b = follow_scene(24, 2);
+    auto out = b;
+    ntr::gx::blend(a, b, out, 1, 2);
+    const auto m = linear(out, 0x17);
+    double t[3];
+    for (int k = 0; k < 3; k++) t[k] = int32_t(param(out, 0x17, 0, 9 + k)) / 4096.0;
+    const double x = 1 * m[0] + 8 * m[6] + t[0], z = 1 * m[2] + 8 * m[8] + t[2];
+    CHECK(near(x, 0, 0.05));
+    CHECK(near(z, 10, 0.05));
+}
+
 // The orbit scene with the camera loaded a second time (as the game does before groups of objects).
 std::vector<Entry> orbit_twice(double yaw) {
     auto s = orbit_scene(yaw);
@@ -377,6 +447,8 @@ int main() {
     test_blend_fraction();
     test_camera_cut();
     test_teleport();
+    test_slot_reused();
+    test_forest_slots();
     test_chunk_alignment();
     test_chunk_alignment_sprites();
     test_texture_change_still_blends();
@@ -386,6 +458,7 @@ int main() {
     test_degenerate_falls_back();
     test_camera_turns();
     test_camera_orbit();
+    test_camera_follows_moving_target();
     test_camera_copies();
     test_camera_copy_not_aligned();
     test_billboard_stays_in_the_world();

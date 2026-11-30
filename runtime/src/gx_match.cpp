@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 #include <string>
 
 namespace ntr::gx {
@@ -50,7 +51,8 @@ std::vector<Chunk> chunks(const std::vector<Entry>& e) {
             x ^= v;
             x *= 1099511628211ull;
         };
-        mix(h, op), mix(g, op);
+        mix(h, op);
+        if (op != 0x50) mix(g, op);  // (the last object, before the flush, has the same shape as the others)
         if (op == 0x10) mix(g, e[i].param);
         if (op == 0x10 || op == 0x2A || op == 0x2B) mix(h, e[i].param);
         if (op == 0x29) mix(h, e[i].param & 0xFFFF), mix(g, e[i].param & 0xFFFF);  // without the alpha and polygon ID
@@ -329,7 +331,13 @@ std::array<double, 3> vec_mul(const std::array<double, 3>& v, const Mat3& m) {
 // without turning, every point moves linearly, as element-wise. Found by least squares (the closest point of the axis
 // to the two eyes), and any slide along it is blended linearly. False when the matrices do not decompose (the caller
 // then blends element-wise).
-bool blend_camera(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& out, size_t ib, double t) {
+// With `depth` (the view depth of what is at the middle of the picture: the train, Link), the camera turns about the
+// point it looks at instead: a camera following the train turns about the train, which moves meanwhile, so no world
+// point stands still in the view and least squares lands anywhere along the turn (the train wobbled in the middle of
+// the picture while the camera turned). The point at that depth straight ahead goes in a straight line from where the
+// first camera looks to where the second does, and stays straight ahead.
+bool blend_camera(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& out, size_t ib, double t,
+                  double depth = std::nan("")) {
     const uint8_t op = out[ib].op;
     int rows[3], trans;
     if (!linear_rows(op, rows)) return false;
@@ -366,16 +374,25 @@ bool blend_camera(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& ou
     for (int i = 0; i < 3; i++) rhs[i] += eps * (ea[i] + eb[i]) / 2;
     Mat3 n_inv;
     if (!invert(n, n_inv)) return false;
-    const std::array<double, 3> w = vec_mul(rhs, n_inv);
+    std::array<double, 3> w = vec_mul(rhs, n_inv);
     // Where the two cameras draw it, blended (they differ by the slide along the axis, and what least squares left).
     const std::array<double, 3> wa = vec_mul(w, ra), wb = vec_mul(w, rb);
     if (blend_linear(a, ia, out, ib, t) != Linear::Blended) return false;
     Mat3 rm;
     for (int r = 0; r < 3; r++)
         for (int k = 0; k < 3; k++) rm[r][k] = int32_t(out[ib + rows[r] + k].param) / 4096.0;
+    std::array<double, 3> want{};  // where `w` is drawn by the blended camera
+    if (!std::isnan(depth)) {
+        // The points looked at (straight ahead, at `depth`): each camera draws its own at (0, 0, depth).
+        const std::array<double, 3> da = vec_mul({0, 0, 1}, ia_inv), db = vec_mul({0, 0, 1}, ib_inv);
+        for (int k = 0; k < 3; k++) w[k] = ea[k] + depth * da[k] + ((eb[k] + depth * db[k]) - (ea[k] + depth * da[k])) * t;
+        want = {0, 0, depth};
+    } else {
+        for (int r = 0; r < 3; r++) want[r] = (wa[r] + ta[r]) + ((wb[r] + tb[r]) - (wa[r] + ta[r])) * t;
+    }
     const std::array<double, 3> wm = vec_mul(w, rm);
     for (int r = 0; r < 3; r++) {
-        const double v = (wa[r] + ta[r]) + ((wb[r] + tb[r]) - (wa[r] + ta[r])) * t - wm[r];
+        const double v = want[r] - wm[r];
         out[ib + trans + r].param = uint32_t(int32_t(std::clamp(std::round(v * 4096.0), -2147483648.0, 2147483647.0)));
     }
     return true;
@@ -486,8 +503,38 @@ World blend_in_world(const std::vector<Entry>& a, size_t ia, const std::vector<E
 
 }  // namespace
 
+namespace {
+double middle_depth(const std::vector<Entry>& e);
+}  // namespace
+
+std::vector<size_t> entry_map(const std::vector<Entry>& a, const std::vector<Entry>& b) {
+    std::vector<size_t> to_a(b.size(), SIZE_MAX);
+    const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
+    for (const auto& [i, j] : chunk_pairs(a, b, ca, cb))
+        for (size_t k = 0; k < cb[j].entries; k++) to_a[cb[j].first + k] = ca[i].first + k;
+    return to_a;
+}
+
+namespace {
+
+// The parameters of a matrix command that hold its translation.
+bool translation_params(uint8_t op, int& first, int& count) {
+    switch (op) {
+    case 0x1C: first = 0, count = 3; return true;
+    case 0x17: case 0x19: first = 9, count = 3; return true;
+    case 0x16: case 0x18: first = 12, count = 3; return true;
+    default: return false;
+    }
+}
+
+// A slot that moves further than this in one scene, at a speed this much off the one it had, was taken by another
+// object (blend's `older`).
+constexpr int64_t kReuseMove = 0x1000;  // 1 unit
+
+}  // namespace
+
 Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vector<Entry>& out, int num, int den,
-            std::vector<char>* why) {
+            std::vector<char>* why, const std::vector<Entry>* older, const std::vector<size_t>* a_to_older) {
     if (why) why->assign(b.size(), 0);
     const auto mark = [&](size_t i, char c) {
         if (why && i < why->size()) (*why)[i] = c;
@@ -536,7 +583,7 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
     for (size_t p = 0; p < cam_len; p++) cam_changed |= a[cam_a + p].param != b[cam_b + p].param;
     char cam_how = 0;
     if (cam_changed) {
-        if (blend_camera(a, cam_a, out, cam_b, double(num) / den)) {
+        if (blend_camera(a, cam_a, out, cam_b, double(num) / den, middle_depth(b))) {
             cam_how = 'C';
         } else {
             // No turn, or no decomposition: element-wise (exact for a slide).
@@ -558,6 +605,23 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
         for (size_t p = 0; p < cam_len; p++) out[jb + p].param = out[cam_b + p].param;
         done[jb] = true;
         mark(jb, cam_how == 'C' ? 'c' : 'x');
+    };
+    // Whether the object matrix at a[ja] / b[jb] moved more than a unit with a speed that is not the one it had from
+    // `older` to `a` (by more than a unit a scene): a moving object keeps its speed, a slot given to another object
+    // does not (standing still, then a jump; or a forest's slots, each a different tree every scene).
+    const auto reused = [&](size_t ja, size_t jb) {
+        int first, count;
+        if (!older || !a_to_older || ja >= a_to_older->size() || !translation_params(b[jb].op, first, count)) return false;
+        const size_t jo = (*a_to_older)[ja];
+        if (jo == SIZE_MAX || jo + size_t(first + count) > older->size() || (*older)[jo].op != a[ja].op) return false;
+        int64_t now = 0, change = 0;
+        for (int k = first; k < first + count; k++) {
+            const int64_t v0 = int64_t(int32_t(a[ja + k].param)) - int32_t((*older)[jo + k].param);
+            const int64_t v1 = int64_t(int32_t(b[jb + k].param)) - int32_t(a[ja + k].param);
+            now = std::max<int64_t>(now, std::abs(v1));
+            change = std::max<int64_t>(change, std::abs(v1 - v0));
+        }
+        return now > kReuseMove && change > kReuseMove;
     };
     const auto blend_range = [&](size_t ia, size_t ib, size_t n) {
         for (size_t k = 0; k < n;) {
@@ -602,7 +666,7 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
                 }
             }
             if ((mode[jb] == 1 || mode[jb] == 2) && jb != cam_b && !is_camera(ja, jb) && linear_rows(op, rows)) {
-                if (jumped(a, ja, out, jb, /*outside_3x3=*/true, kJumpObject)) {
+                if (jumped(a, ja, out, jb, /*outside_3x3=*/true, kJumpObject) || reused(ja, jb)) {
                     ++snapped;
                     mark(jb, 'S');
                     continue;
@@ -620,6 +684,11 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
                 mark(jb, 'S');
                 continue;
             }
+            if (object && reused(ja, jb)) {
+                ++snapped;
+                mark(jb, 'S');
+                continue;
+            }
             if (!camera) mark(jb, linear == Linear::Blended ? 'L' : 'E');
             for (size_t p = 0; p < len; p++) {
                 if (a[ja + p].param == b[jb + p].param) continue;
@@ -630,12 +699,8 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
             }
         }
     };
-    if (same_opcodes(a, b)) {
-        blend_range(0, 0, b.size());
-        return {blended, snapped, false};
-    }
     const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
-    for (const auto& [i, j] : matched_chunks(ca, cb)) blend_range(ca[i].first, cb[j].first, cb[j].entries);
+    for (const auto& [i, j] : chunk_pairs(a, b, ca, cb)) blend_range(ca[i].first, cb[j].first, cb[j].entries);
     // The copies of the camera where the streams did not line up.
     if (cam_how)
         for (size_t i = 0; i < b.size(); i += entry_count(b[i].op))
@@ -674,6 +739,7 @@ struct Draw {
     uint32_t tex = 0, attr = 0;
     std::vector<size_t> chain;     // the matrix commands that made the position matrix, in order
     std::array<double, 3> view{};  // the vertex in view space (position matrix only)
+    Mat4 pos{};                    // the position matrix
 };
 
 // Runs a stream's matrix stacks (projection and position; the vector and texture matrices do not move vertices).
@@ -788,6 +854,7 @@ std::vector<Draw> draws(const std::vector<Entry>& e) {
             Draw d;
             d.index = begin, d.tex = tex, d.attr = attr, d.chain = chain, d.w = c[3];
             d.view = {vw[0], vw[1], vw[2]};
+            d.pos = pos;
             if (std::abs(c[3]) > 1e-9) d.x = (c[0] / c[3] + 1) * 128, d.y = (1 - c[1] / c[3]) * 96;
             out.push_back(d);
         }
@@ -801,15 +868,7 @@ std::vector<Draw> draws(const std::vector<Entry>& e) {
 std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<Entry>& out,
                         double t, const std::vector<char>& why, double threshold, const std::vector<double>* prev_out,
                         std::vector<double>* this_out) {
-    // Where each entry of `b` is in `a`: the same index for the same opcodes, else through the aligned chunks.
-    std::vector<size_t> to_a(b.size(), SIZE_MAX);
-    if (same_opcodes(a, b)) {
-        for (size_t i = 0; i < b.size(); i++) to_a[i] = i;
-    } else {
-        const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
-        for (const auto& [i, j] : matched_chunks(ca, cb))
-            for (size_t k = 0; k < cb[j].entries; k++) to_a[cb[j].first + k] = ca[i].first + k;
-    }
+    const std::vector<size_t> to_a = entry_map(a, b);
     const std::vector<Draw> da = draws(a), db = draws(b), dout = draws(out);
     std::vector<const Draw*> a_at(a.size(), nullptr);
     for (const Draw& d : da) a_at[d.index] = &d;
@@ -919,6 +978,104 @@ std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b
                   total, matched, off, threshold, worst, counts['C'], counts['c'], counts['W'], counts['w'], counts['L'],
                   counts['E'], counts['S'], counts['='], counts['X']);
     return line + text;
+}
+
+
+namespace {
+
+// The view depth of what is drawn at the middle of the picture (the median of the draws within a sixth of the
+// screen of its centre), or NaN when too little is there.
+double middle_depth(const std::vector<Entry>& e) {
+    std::vector<double> z;
+    for (const Draw& d : draws(e))
+        if (d.w > 0 && std::abs(d.x - 128) < 43 && std::abs(d.y - 96) < 32) z.push_back(d.view[2]);
+    if (z.empty()) return std::nan("");
+    std::nth_element(z.begin(), z.begin() + long(z.size() / 2), z.end());
+    return z[z.size() / 2];
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// Which chunks are the same object (chunk_pairs)
+
+std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, const std::vector<Entry>& b,
+                                                   const std::vector<Chunk>& ca, const std::vector<Chunk>& cb) {
+    std::vector<std::pair<size_t, size_t>> order;
+    if (same_opcodes(a, b) && ca.size() == cb.size()) {
+        for (size_t i = 0; i < cb.size(); i++) order.push_back({i, i});
+    } else {
+        order = matched_chunks(ca, cb);
+    }
+    struct Id {
+        uint64_t model = 0;
+        bool placed = false;
+        std::array<double, 3> at{};
+    };
+    const auto ids = [](const std::vector<Entry>& e, const std::vector<Chunk>& c) {
+        std::vector<Id> out(c.size());
+        for (size_t k = 0; k < c.size(); k++) {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = c[k].first; i < c[k].first + c[k].entries && i < e.size(); i++)
+                if (is_vertex_op(e[i].op)) {
+                    h ^= e[i].op, h *= 1099511628211ull;
+                    h ^= e[i].param, h *= 1099511628211ull;
+                }
+            out[k].model = h;
+        }
+        const size_t cam = camera_load(e);
+        Affine cm, ci;
+        if (cam == SIZE_MAX || cam + size_t(entry_count(e[cam].op)) > e.size() || !read_affine(e, cam, cm) || !inverse(cm, ci))
+            return out;
+        for (const Draw& d : draws(e)) {
+            const auto it = std::upper_bound(c.begin(), c.end(), d.index, [](size_t i, const Chunk& x) { return i < x.first; });
+            if (it == c.begin()) continue;
+            Id& id = out[size_t(it - c.begin()) - 1];
+            if (id.placed) continue;
+            std::array<double, 3> w = vec_mul({d.pos[3][0], d.pos[3][1], d.pos[3][2]}, ci.r);
+            for (int k = 0; k < 3; k++) w[size_t(k)] += ci.t[size_t(k)];
+            id.at = w, id.placed = true;
+        }
+        return out;
+    };
+    const std::vector<Id> ia = ids(a, ca), ib = ids(b, cb);
+    // A chunk's size without the flush that ends the last one.
+    const auto size_of = [](const std::vector<Entry>& e, const Chunk& c) {
+        return c.entries && c.first + c.entries <= e.size() && e[c.first + c.entries - 1].op == 0x50 ? c.entries - 1 : c.entries;
+    };
+    constexpr double kSame = 0.5;  // units
+    struct Candidate {
+        double d;
+        size_t i, j;
+    };
+    std::vector<Candidate> cands;
+    std::unordered_multimap<uint64_t, size_t> by_model;
+    for (size_t i = 0; i < ca.size(); i++)
+        if (ia[i].placed) by_model.insert({ia[i].model ^ ca[i].shape, i});
+    for (size_t j = 0; j < cb.size(); j++) {
+        if (!ib[j].placed) continue;
+        const auto [lo, hi] = by_model.equal_range(ib[j].model ^ cb[j].shape);
+        for (auto it = lo; it != hi; ++it) {
+            const size_t i = it->second;
+            if (ca[i].shape != cb[j].shape || size_of(a, ca[i]) != size_of(b, cb[j]) || ia[i].model != ib[j].model) continue;
+            double d = 0;
+            for (int k = 0; k < 3; k++) d = std::max(d, std::abs(ia[i].at[size_t(k)] - ib[j].at[size_t(k)]));
+            if (d < kSame) cands.push_back({d, i, j});
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const Candidate& x, const Candidate& y) {
+        return x.d != y.d ? x.d < y.d : x.j < y.j;
+    });
+    std::vector<size_t> pair_of(cb.size(), SIZE_MAX);
+    std::vector<bool> used(ca.size(), false);
+    for (const Candidate& c : cands)
+        if (!used[c.i] && pair_of[c.j] == SIZE_MAX) pair_of[c.j] = c.i, used[c.i] = true;
+    for (const auto& [i, j] : order)
+        if (pair_of[j] == SIZE_MAX && !used[i] && ca[i].entries == cb[j].entries) pair_of[j] = i, used[i] = true;
+    std::vector<std::pair<size_t, size_t>> out;
+    for (size_t j = 0; j < cb.size(); j++)
+        if (pair_of[j] != SIZE_MAX) out.push_back({pair_of[j], j});
+    return out;
 }
 
 }  // namespace ntr::gx

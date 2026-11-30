@@ -160,6 +160,21 @@ scene, this blend, the next scene), how much its step changes, in screen pixels,
   own clock, each blended to the moment it is drawn: 60 a second, off by a stdev of 2.0 ms. What is left: the
   frames are drawn on the game thread, between emulated frames (5.6 ms median, 10 ms p95, 35 ms peaks), so one due
   while a frame is emulated goes out late. Evener than that needs the frames drawn on a thread of their own.
+- Link's village (trees "going wild" while walking): the forest's trees are drawn in slots the game hands to
+  another tree every scene as Link walks (each slot jumping 2 to 4 units a scene, below the 4-unit object limit),
+  so each was drawn sliding between two trees. The scene before the previous one is now kept: an object that moves
+  more than a unit at a speed more than a unit off the one it had is drawn as it is (something really moving, a
+  train, an NPC, keeps its speed). Then, better: chunks are paired as the same object whatever order they were
+  drawn in (`gx::chunk_pairs`): by model (a hash of their vertex data), shape and where their first draw stands in
+  the world (the camera taken out), within half a unit, nearest first; the rest by order as before. The trees are
+  found again in whatever slot. Village walk, world draws whose step changed by more than 1 pixel: 1.9% -> 0.16%,
+  the largest change 220 -> 2.2 pixels; Hyrule Castle 184 -> 3.1.
+- The camera turns about what it looks at: the view depth of what is drawn in the middle of the picture (the train,
+  Link) gives the point straight ahead; that point goes in a straight line between where the two cameras look and
+  stays straight ahead. A camera following a moving train has no world point that stands still in the view, so the
+  least-squares turning axis (kept when nothing is in the middle) landed anywhere and the train wobbled in the
+  middle of the picture. (Unit test: the train moves 2 units while the camera turns 24 degrees; halfway it is dead
+  ahead.) Not checked on the train in the game yet.
 - Hyrule Castle's platform: the rails scroll with the ground and walls (measured on screenshots, with and without
   interpolation), about 10% faster than the castle wall behind them: parallax, not a bug.
 

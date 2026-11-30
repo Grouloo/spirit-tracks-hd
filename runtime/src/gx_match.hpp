@@ -47,6 +47,15 @@ std::vector<std::pair<size_t, size_t>> align(const std::vector<Chunk>& a, const 
 // were otherwise drawn as in the new scene, a scene ahead of the rest.
 std::vector<std::pair<size_t, size_t>> matched_chunks(const std::vector<Chunk>& a, const std::vector<Chunk>& b);
 
+// The chunks of the streams `a` and `b` (chunks(a), chunks(b)) that are the same object, whatever order the game drew
+// them in: each chunk is known by its model (its vertex data) and where it stands in the world (its first draw's
+// origin, the scene's camera taken out). Chunks of the same shape, size and model closer than half a unit are paired,
+// nearest first (a forest: the game hands each slot to another tree every scene as Link walks, and the trees, which
+// stand still, are found again wherever they were drawn); the rest keep the pairing by order (matched_chunks, or the
+// same index for the same opcodes). As pairs (a's chunk, b's chunk), in b's order.
+std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, const std::vector<Entry>& b,
+                                                   const std::vector<Chunk>& ca, const std::vector<Chunk>& cb);
+
 // Blends the matrix parameters of `out` (a copy of `b`) back towards `a` by (den - num) / den, where the two streams
 // match (the same opcodes, or aligned chunks). Object matrices (position mode) have their 3x3 part blended as a
 // rotation along the shortest arc plus a linear scale/shear, and the camera as a turn about the axis it turned about
@@ -60,8 +69,18 @@ struct Blend {
 // With `why` (debugging), it is sized as `b` and each matrix command's first entry gets how it was blended:
 // 'C' the camera, 'c' a copy of it, 'W' in the world (blend_in_world), 'w' the same but jumped, 'L' as a rotation,
 // 'E' element-wise, 'S' snapped, '=' unchanged, 'X' a camera that did not decompose; 0 where the streams do not match.
+//
+// With `older` (the scene before `a`) and `a_to_older` (entry_map(older, a)): an object that moves more than a unit
+// at a speed more than a unit off the one it had from `older` to `a` is not blended either: the game gave its slot to
+// another object (Link's village: as he walks, each slot of the forest is another tree every scene), which was drawn
+// sliding between the two. Something really moving keeps its speed and is blended.
 Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vector<Entry>& out, int num, int den,
-            std::vector<char>* why = nullptr);
+            std::vector<char>* why = nullptr, const std::vector<Entry>* older = nullptr,
+            const std::vector<size_t>* a_to_older = nullptr);
+
+// Where each entry of `b` is in `a` (SIZE_MAX where nothing matches): the same index for the same opcodes, else
+// through the matched chunks.
+std::vector<size_t> entry_map(const std::vector<Entry>& a, const std::vector<Entry>& b);
 
 // Debugging (ST_GX_TRACE): runs the matrix stacks of `a`, `b` and the blended `out` (a copy of `b`), projects the
 // first vertex of every BEGIN_VTXS to the screen (256 x 192) in each, and reports in text the draws whose blended

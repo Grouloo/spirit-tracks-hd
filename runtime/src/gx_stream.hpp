@@ -77,13 +77,17 @@ private:
     void dump(const Scene& prev, const Scene& scene);
     void check_replay(const Scene& scene);
     void interpolate_scene(const Scene& prev, const Scene& scene);
+    bool want_older() const { return interpolate || display_rate; }
     // Runs `entries` from `scene`'s start state through the geometry engine and makes the result the render list,
     // keeping the rest of the engine's state as it was. restore_real() brings back the real render list.
     void replay(const Scene& scene, const std::vector<Entry>& entries);
     void restore_real();
 
     melonDS::GPU3D& g_;
-    Scene current_, prev_, older_;  // older_: the scene before prev_ (display_rate)
+    Scene current_, prev_, older_, oldest_;  // older_: the scene before prev_, oldest_ the one before that
+    // Where each entry of prev_ is in older_, and of older_ in oldest_ (entry_map): to tell a slot another object took
+    // (blend's `older`).
+    std::vector<size_t> prev_to_older_, older_to_oldest_;
     std::vector<Scene> done_;
     bool have_prev_ = false, prev_flushed_ = false, have_older_ = false;
     uint64_t vblanks_ = 0;

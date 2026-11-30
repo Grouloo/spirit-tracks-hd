@@ -223,13 +223,16 @@ void Streams::on_vblank(bool flushed) {
         if (flushed && check && !scene.start.empty()) check_replay(scene);
         else if (flushed && interpolate && !scene.start.empty()) interpolate_scene(prev_, scene);
     }
-    if (display_rate) {
+    if (want_older()) {
+        oldest_ = std::move(older_);
+        older_to_oldest_ = std::move(prev_to_older_);
         older_ = std::move(prev_);
         have_older_ = have_prev_ && prev_flushed_;
     }
     prev_ = std::move(scene);
     have_prev_ = true;
     prev_flushed_ = flushed;
+    if (want_older()) prev_to_older_ = have_older_ ? entry_map(older_.entries, prev_.entries) : std::vector<size_t>{};
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -314,7 +317,9 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
     }
     std::vector<Entry> entries = scene.entries;
     std::vector<char> why;
-    const Blend b = blend(prev.entries, scene.entries, entries, gap - 1, gap, tracing() ? &why : nullptr);
+    const bool continuous = !prev_to_older_.empty();  // (prev_ is `prev` here; older_ the scene before it)
+    const Blend b = blend(prev.entries, scene.entries, entries, gap - 1, gap, tracing() ? &why : nullptr,
+                          continuous ? &older_.entries : nullptr, continuous ? &prev_to_older_ : nullptr);
     if (tracing()) {
         std::fprintf(trace_, "vb %llu: blend %d/%d (gap %d): %zu params, %zu snapped%s, %s opcodes\n",
                      (unsigned long long)vblanks_, gap - 1, gap, gap, b.blended, b.snapped, b.cut ? ", CUT" : "",
@@ -361,7 +366,9 @@ uint32_t Streams::render_between(double x, const std::function<uint32_t()>& rend
         constexpr int kDen = 1 << 12;
         std::vector<Entry> entries = prev_.entries;
         std::vector<char> why;
-        const Blend b = blend(older_.entries, prev_.entries, entries, int(since / gap * kDen), kDen, tracing() ? &why : nullptr);
+        const bool continuous = !older_to_oldest_.empty();
+        const Blend b = blend(older_.entries, prev_.entries, entries, int(since / gap * kDen), kDen, tracing() ? &why : nullptr,
+                              continuous ? &oldest_.entries : nullptr, continuous ? &older_to_oldest_ : nullptr);
         if (tracing()) {
             std::fprintf(trace_, "vb %llu x %.2f: between, t %.3f (gap %d): %zu params, %zu snapped%s\n",
                          (unsigned long long)vblanks_, x, since / gap, gap, b.blended, b.snapped, b.cut ? ", CUT" : "");
