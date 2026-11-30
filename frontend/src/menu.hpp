@@ -45,6 +45,7 @@ struct MenuState {
     bool smooth_cuts = true;   // a camera cut within the same place becomes a camera move (Runtime::set_smooth_cuts)
     int cinema_bars = 1;       // black bars: 0 off, 1 in cutscenes, 2 always (Runtime::set_cinema; GPU renderers)
     int cinema_dof = 1;        // depth of field: the same (OpenGL renderer)
+    bool subtitles = false;    // Top screen dialogue replicated as subtitles on touch screen
     bool unpaced = false;      // developer option (testing only): no frame limit; not saved
     int language = -1;         // DS firmware language: -1 auto (system locale), 1 EN, 2 FR, 3 DE, 4 IT, 5 ES
     bool europe = false;       // a BKIP (Europe) ROM: also carries German and Italian

@@ -15,7 +15,7 @@ constexpr uint32_t kShade = 0x55000000, kPanel = 0xF0181820, kRow = 0xFF2A2A34, 
 
 // The Settings page shows one category at a time (kCategory, the line of chips at its top); the buttons at the end
 // (Continue, Report a bug, Quit) are on every one.
-enum RowId { kCategory, kScreen, kRenderer, kResolution, kTextures, kFixes, kInterp, kInterpRate, kVsync, kSmoothCuts, kCinemaBars, kCinemaDof, kPicture, kHdText, kSize, kWide, kFps, kFullscreen, kStick, kLanguage,
+enum RowId { kCategory, kScreen, kRenderer, kResolution, kTextures, kFixes, kInterp, kInterpRate, kVsync, kSmoothCuts, kCinemaBars, kCinemaDof, kPicture, kHdText, kSubtitles, kSize, kWide, kFps, kFullscreen, kStick, kLanguage,
              kDev, kContinue, kReport, kQuit,
              kRowCount };
 constexpr int kScales[] = {2, 4, 6, 8};
@@ -30,7 +30,7 @@ const char* const kCategoryNames[kCategories] = {"Display", "Graphics", "Game", 
 // The category a Settings row is in (-1: on every one).
 int row_category(int row) {
     switch (row) {
-        case kScreen: case kPicture: case kHdText: case kSize: case kFps: case kFullscreen: return 0;
+        case kScreen: case kPicture: case kHdText: case kSubtitles: case kSize: case kFps: case kFullscreen: return 0;
         case kRenderer: case kResolution: case kTextures: case kFixes: case kWide:
         case kInterp: case kInterpRate: case kVsync: case kSmoothCuts: case kCinemaBars: case kCinemaDof: return 1;
         case kStick: case kLanguage: return 2;
@@ -104,6 +104,7 @@ Menu::Geometry Menu::geometry(const MenuState& s, float win_w, float win_h, floa
     }
     r[kPicture] = {"Picture", {"Sharp", "Smooth"}, s.smooth ? 1 : 0, {true, true}, {}, {}};
     r[kHdText] = {"HD text", {"Off", "On"}, s.hd_text ? 1 : 0, {true, true}, {}, {}};
+    r[kSubtitles] = {"Top text on touch", {"Off", "On"}, s.subtitles ? 1 : 0, {true, true}, {}, {}};
     r[kSize] = {"Picture size", {"Fit", "Stretch"}, s.stretch ? 1 : 0, {true, true}, {}, {}};
     {
         int chosen = 0;
@@ -216,6 +217,7 @@ MenuResult Menu::choose(int row, int choice, MenuState& s) {
             break;
         case kPicture: s.smooth = choice == 1; break;
         case kHdText: s.hd_text = choice == 1; break;
+        case kSubtitles: s.subtitles = choice == 1; break;
         case kSmoothCuts: s.smooth_cuts = choice == 1; break;
         case kCinemaBars:
             if (choice != 0 && !s.gpu) return MenuResult::None;
@@ -410,6 +412,7 @@ void Menu::draw_panel(GlPresenter& gl, const MenuState& s, float win_w, float wi
     const char* hint = s.unpaced ? "Unpaced (testing only): no frame limit, no sound; gameplay bugs may happen."
                      : category == 3 ? "Developer options are for testing only: gameplay bugs may happen."
                      : s.gpu_failed ? "The GPU renderer could not start: software only."
+                     : category == 1 && s.interp ? "3D at 60 fps (test): blends the 3D, 1 frame more lag, more work."
                                     : "Esc: close. Arrows: choose. PgUp/PgDn: category. Tab: page.";
     gl.text(p.x + pad, win_h - pad - small, small, hint, kHint);
 }

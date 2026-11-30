@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <utility>
 
+#include "GPU.h"
 #include "gx_hook.hpp"
 #include "runtime_internal.hpp"
 
@@ -202,6 +203,8 @@ void Streams::on_vblank(bool flushed) {
         if (!flushed) restore_real();
         restore_pending_ = false;
     }
+    // (Still set at this point of a frame that captured: GPU::StartScanline clears it after GPU3D::VBlank.)
+    if (g_.GPU.CaptureEnable) capture_seen_ = true;
     if (done_.empty()) {
         // A view of our own: the scene on screen, seen from it, this frame too.
         if (view_active() && !display_rate && have_prev_ && prev_flushed_ && !flushed && !prev_.start.empty()) replay_viewed(prev_);
@@ -212,6 +215,8 @@ void Streams::on_vblank(bool flushed) {
     done_.clear();
     scene.vblank = vblanks_;
     scene.swap = g_.GPU.ScreenSwap;
+    scene.capture = capture_seen_;
+    capture_seen_ = false;
     if (tracing())
         std::fprintf(trace_, "vb %llu: new scene (%zu entries, %zu flushes this frame, %s, screen swap %d), previous at vb %llu\n",
                      (unsigned long long)vblanks_, scene.entries.size(), flushes, flushed ? "swapped" : "not swapped",
@@ -333,6 +338,14 @@ void Streams::check_replay(const Scene& scene) {
 // ---------------------------------------------------------------------------------------------------------------
 // Interpolation
 
+// Whether two consecutive scenes can be blended at all, whatever their commands. A game that shows 3D on both screens
+// draws each screen's scene in turn and keeps the other with a display capture: consecutive scenes are then views for
+// different screens (and a blended scene would be captured). And when the 3D moves to the other screen (Phantom
+// Hourglass and Spirit Tracks move it between the screens) the scene before may belong to the other screen's view.
+bool Streams::blendable(const Scene& a, const Scene& b) {
+    return a.swap == b.swap && !a.capture && !b.capture;
+}
+
 void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
     // One frame of latency: this frame shows the time one frame before the new scene, between the two scenes. With
     // the game's usual two-frame step that is the midpoint. (A one-frame step is a catch-up after a late scene, and
@@ -345,6 +358,12 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
     if (gap < 2 || gap > 4 || prev.swap != scene.swap) {
         if (view_active()) replay_viewed(scene);
         ++not_interpolated_;
+        return;
+    }
+    if (!blendable(prev, scene)) {
+        if (view_active()) replay_viewed(scene);
+        ++not_interpolated_;
+        ++held_;
         return;
     }
     std::vector<Entry> entries = scene.entries;
@@ -396,7 +415,7 @@ uint32_t Streams::render_between(double x, const std::function<uint32_t()>& rend
     const double since = double(vblanks_ - prev_.vblank) + std::clamp(x, 0.0, 1.0);
     const int gap = have_older_ ? int(prev_.vblank - older_.vblank) : 0;
     uint32_t out = 0;
-    if (gap >= 2 && gap <= 4 && since < gap && !prev_.start.empty() && older_.swap == prev_.swap) {
+    if (gap >= 2 && gap <= 4 && since < gap && !prev_.start.empty() && blendable(older_, prev_)) {
         constexpr int kDen = 1 << 12;
         std::vector<Entry> entries = prev_.entries;
         std::vector<char> why;
@@ -681,12 +700,12 @@ void Streams::report(uint64_t frame) {
         log("gx-check: frame %llu: replayed %d scenes, %d differ from the real polygon list, %.2f ms per replay\n",
             (unsigned long long)frame, checked_, check_failed_, checked_ ? replay_ms_ / checked_ : 0.0);
     if ((interpolate || display_rate) && probe)
-        log("gx-interp: frame %llu: interpolated %d scenes, %d not (%d camera cuts), %d matrices snapped, %d sprites "
-            "moved, %.2f ms per replay\n",
-            (unsigned long long)frame, interpolated_, not_interpolated_, cuts_, snapped_, sprites_moved_,
+        log("gx-interp: frame %llu: interpolated %d scenes, %d not (%d camera or projection cuts, %d held for a display "
+            "capture or a screen swap), %d matrices snapped, %d sprites moved, %.2f ms per replay\n",
+            (unsigned long long)frame, interpolated_, not_interpolated_, cuts_, held_, snapped_, sprites_moved_,
             interpolated_ ? replay_ms_ / interpolated_ : 0.0);
     pattern_.clear();
-    scenes_ = identical_ = checked_ = check_failed_ = interpolated_ = not_interpolated_ = cuts_ = snapped_ = 0;
+    scenes_ = identical_ = checked_ = check_failed_ = interpolated_ = not_interpolated_ = cuts_ = snapped_ = held_ = 0;
     sprites_moved_ = 0;
     entries_ = matrix_params_ = vertex_params_ = diff_matrix_ = diff_vertex_ = diff_other_ = diff_projection_ = 0;
     chunk_entries_ = chunk_matched_ = same_matrix_ = same_vertex_ = 0;

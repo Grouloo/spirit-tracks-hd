@@ -51,6 +51,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_strecomp_st_StInput_nativeSetHdText(J
     st::pad::hd_text.store(on != JNI_FALSE ? 1 : 0);
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_strecomp_st_StInput_nativeSetSubtitles(JNIEnv*, jclass, jboolean on) {
+    st::pad::subtitles.store(on != JNI_FALSE ? 1 : 0);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_strecomp_st_StInput_nativeSetFps(JNIEnv*, jclass, jboolean on) {
     st::pad::fps.store(on != JNI_FALSE);
 }
@@ -102,6 +106,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_strecomp_st_StInput_nativeSetStick(JN
 
 extern "C" JNIEXPORT void JNICALL Java_com_strecomp_st_StInput_nativeSetTextures(JNIEnv*, jclass, jint mode) {
     st::pad::textures.store(int(mode));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_strecomp_st_StInput_nativeSetInterpolate(JNIEnv*, jclass, jboolean on) {
+    st::pad::interpolate.store(on ? 1 : 0);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_strecomp_st_StInput_nativeSetWide(JNIEnv*, jclass, jint mode) {

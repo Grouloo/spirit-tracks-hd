@@ -40,6 +40,9 @@ public final class StInput {
     /** Render dialogue text with a smooth vector font at screen resolution. */
     public static native void nativeSetHdText(boolean on);
 
+    /** Top text on touch: with only the touch screen shown, the top screen's dialogue as subtitles on it. */
+    public static native void nativeSetSubtitles(boolean on);
+
     /** The FPS counter in the corner of the picture. */
     public static native void nativeSetFps(boolean on);
 
@@ -76,6 +79,9 @@ public final class StInput {
     /** The 3D's textures with the GPU renderer: 0 the DS's pixels, 1 smooth, 2 sharp (crisp, soft only between texels),
      *  3 xBR (the texels' edges redrawn as lines). */
     public static native void nativeSetTextures(int mode);
+
+    /** The 3D at 60 fps: each new 3D scene of the game's 30 is first shown blended with the one before. */
+    public static native void nativeSetInterpolate(boolean on);
 
     /** Widescreen mode: 0 off, 1 16:9, 2 21:9. */
     public static native void nativeSetWide(int mode);

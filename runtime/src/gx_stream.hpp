@@ -24,6 +24,7 @@ struct Scene {
     // The screen engine A (the 3D) was on when it was swapped in. Scenes with 3D on both screens alternate: one scene
     // the top screen, the next the bottom one, and those two are never blended.
     bool swap = false;
+    bool capture = false;  // a display capture ran since the scene before (3D on both screens, effects)
     // Engine A's sprites (OAM) while this scene was on screen: the game places them in the same tick as it builds the
     // scene, and they change at the same VBlank (taken at the VBlank that replaces the scene).
     std::array<uint16_t, 512> oam{};
@@ -94,6 +95,7 @@ private:
     void check_replay(const Scene& scene);
     void interpolate_scene(const Scene& prev, const Scene& scene);
     bool want_older() const { return interpolate || display_rate; }
+    static bool blendable(const Scene& a, const Scene& b);
     // Runs `entries` from `scene`'s start state through the geometry engine and makes the result the render list,
     // keeping the rest of the engine's state as it was. restore_real() brings back the real render list.
     void replay(const Scene& scene, const std::vector<Entry>& entries);
@@ -111,6 +113,7 @@ private:
     std::vector<size_t> prev_to_older_, older_to_oldest_;
     std::vector<Scene> done_;
     bool have_prev_ = false, prev_flushed_ = false, have_older_ = false;
+    bool capture_seen_ = false;  // a display capture ran since the last scene arrived
     uint64_t vblanks_ = 0;
 
     // Saved around a replay: the engine state, and the real scene's part of vertex and polygon RAM.
@@ -135,7 +138,7 @@ private:
     uint64_t diff_projection_ = 0;                                  // of which in the projection matrix
     uint64_t chunk_entries_ = 0, chunk_matched_ = 0;                // in the other pairs
     int checked_ = 0, check_failed_ = 0;
-    int interpolated_ = 0, not_interpolated_ = 0, cuts_ = 0, snapped_ = 0, sprites_moved_ = 0;
+    int interpolated_ = 0, not_interpolated_ = 0, cuts_ = 0, snapped_ = 0, sprites_moved_ = 0, held_ = 0;
     double replay_ms_ = 0;
     std::FILE* trace_ = nullptr;
     View view_;

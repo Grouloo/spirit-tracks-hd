@@ -47,6 +47,8 @@ static const KnownRom kKnownRoms[] = {
     // The same Revision 0 with its secure area decrypted (a common dump form): same game, different SHA-1.
     {"b0c1db2130cf04ed8c61cdaa0bb425415e435de0", "", 0, "BKIP", "Europe",
      "The Legend of Zelda - Spirit Tracks (Europe) (En,Fr,De,Es,It) (decrypted secure area)", true, 0},
+    {"25754d08acf6d38b1faf79d2817a798e740dacd1", "", 0, "BKIP", "Europe (PT-BR)",
+     "The Legend of Zelda - Spirit Tracks (Europe) (PT-BR)", true, 0},
     {"dcb221a89acb894503a461c2c7d4cfdad9a06b68", "", 0, "BKIP", "Europe (Rev 1)",
      "The Legend of Zelda - Spirit Tracks (Europe) (En,Fr,De,Es,It) (Rev 1)", true, 1},
     {"b9096f46e9163750a9e3f6c2fc0758e6094b6135", "", 0, "BKIP", "Europe (Rev 1)",

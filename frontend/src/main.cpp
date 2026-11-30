@@ -19,6 +19,11 @@
 //                        [--fullscreen] [--unpaced] [--module M] [--read-only-save] [--renderer software|compute|opengl]
 //                        [--scale 2|4|6|8] [--continue] [--wide] [--wide21] [--wide1610] [--textures pixels|smooth|sharp|xbr]
 //                        [--fixes 0-3] [--hd-text] [--language auto|en|fr|de|it|es] [--setup] [--no-launcher]
+//                        [--interpolate] [--fps-probe] [--gx-probe] [--gx-check] [--gx-dump-at-frame N]
+// --interpolate: the 3D at 60 fps, blended between the game's 30 Hz scenes (runtime/src/gx_stream.cpp). The probes
+// (testing, docs/TESTING.md) log how often a new 3D scene comes, how well consecutive scenes match and how many were
+// interpolated or cut (--gx-probe), whether replaying a scene gives the real polygon list (--gx-check, which turns
+// interpolation off), and write one scene's commands to gx_scene.txt (game data: keep it local).
 // PC release builds (ST_PC_SETUP) open the launcher first (pc_launcher.cpp), unless a test, --continue or --no-launcher.
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
@@ -104,11 +109,13 @@ std::atomic<int> stick_x{0}, stick_y{0};
 std::atomic<int> stick_mode{-1};
 std::atomic<int> textures{-1};
 std::atomic<int> fixes{-1};
+std::atomic<int> interpolate{-1};
 std::atomic<int> compute{-1};
 std::atomic<bool> compute_failed{false};
 std::atomic<bool> resume_done{false};
 std::atomic<int> wide_mode{-1};
 std::atomic<int> hd_text{-1};
+std::atomic<int> subtitles{-1};
 std::atomic<bool> unpaced{false};  // developer option (testing only): no frame limit
 std::atomic<int> map_x{0}, map_y{0}, map_w{0}, map_h{0};
 std::atomic<bool> map_hidden{false};
@@ -267,6 +274,7 @@ struct Settings {
     bool smooth_cuts = true;  // a camera cut within the same place becomes a camera move (Runtime::set_smooth_cuts)
     int cinema_bars = 1;      // black bars: 0 off, 1 in cutscenes, 2 always (Runtime::set_cinema)
     int cinema_dof = 1;       // depth of field (OpenGL renderer): the same
+    bool subtitles = false; // replicate top-screen dialogue as subtitles on touch screen
     int language = kLangAuto;  // DS firmware language: -1 auto (system locale), 0-5 explicit DS code
 };
 
@@ -299,6 +307,8 @@ Settings load_settings(const fs::path& p) {
         else if (k == "smooth_cuts") s.smooth_cuts = v != "0";
         else if (k == "cinema_bars") s.cinema_bars = std::clamp(std::atoi(v.c_str()), 0, 2);
         else if (k == "cinema_dof") s.cinema_dof = std::clamp(std::atoi(v.c_str()), 0, 2);
+        else if (k == "interpolate") { if (v == "1" && s.interp == 0) s.interp = 1; }  // (upstream's on / off)
+        else if (k == "subtitles") s.subtitles = v == "1";
         else if (k == "language") {
             const int parsed = parse_language(v);
             if (parsed >= kLangAuto) s.language = parsed;
@@ -334,6 +344,7 @@ void save_settings(const fs::path& p, const Settings& s) {
     f << "smooth_cuts=" << (s.smooth_cuts ? 1 : 0) << "\n";
     f << "cinema_bars=" << s.cinema_bars << "\n";
     f << "cinema_dof=" << s.cinema_dof << "\n";
+    f << "subtitles=" << (s.subtitles ? 1 : 0) << "\n";
     f << "language=" << language_name(s.language) << "\n";
 }
 
@@ -894,6 +905,7 @@ private:
             v = st::compute_views(float(w), float(h), view.layout, view.stretch, extra, dual_3d_ ? 2 : frame.wide_layer);
         }
         gl_->begin(w, h);
+        const float ui = std::max(1.0f, SDL_GetWindowDisplayScale(window_));
         if (v.top_shown) {
             gl_->screen(frame, 0, v.top, view.smooth, extra > 0, layer_held(0));
             const bool hud_top = extra > 0 && frame.wide_layer == 0;
@@ -905,6 +917,9 @@ private:
             const bool hud_bot = extra > 0 && frame.wide_layer == 1;
             gl_->draw_hd_text(1, v.bottom, layer_wide(1) ? extra : 0, hud_bot ? frame_hud.data() : nullptr,
                               hud_bot ? frame_hud_count : 0);
+            if (!v.top_shown && view.subtitles) {
+                gl_->draw_top_subtitles_on_bottom(v.bottom, layer_wide(1) ? extra : 0, ui);
+            }
         }
         // The minimap: the screen not shown, small, where the phone's pad put it (st::pad::map_*), like a game's
         // corner map. The same picture as that screen would show, kept to its own shape inside the rectangle.
@@ -948,7 +963,10 @@ private:
             }
             gl_->screen(frame, layer, r, view.smooth, extra > 0, layer_held(layer));
             const bool hud = layer_extra && layer == frame.wide_layer;
-            gl_->draw_hd_text(layer, r, layer_extra, hud ? frame_hud.data() : nullptr, hud ? frame_hud_count : 0);
+            // (Not the top screen's text when it is already shown as subtitles: drawn twice, at two sizes, the HD
+            // font's atlas would be rebuilt every frame.)
+            if (!(view.subtitles && layer == 0))
+                gl_->draw_hd_text(layer, r, layer_extra, hud ? frame_hud.data() : nullptr, hud ? frame_hud_count : 0);
         }
         // Frames per second: the game's frames shown, counted over a second.
         if (count_game_frame) fps_frames_++;
@@ -957,7 +975,7 @@ private:
             fps_frames_ = 0;
             fps_since_ = now;
         }
-        const float ui = std::max(1.0f, SDL_GetWindowDisplayScale(window_));
+        // `ui` is already computed above for subtitle scaling.
         if (st::pad::fps.load()) {  // (the PC menu, F4 and the phone menu all set it)
             char text[16];
             std::snprintf(text, sizeof text, "%d.%d", st::pad::game_fps10.load() / 10, st::pad::game_fps10.load() % 10);
@@ -1012,6 +1030,7 @@ private:
             ms.wide_mode = view.wide_mode;
             ms.textures = view.textures;
             ms.fixes = view.fixes;
+            ms.interp = view.interp;
             ms.compute = view.compute;
             ms.hd_text = view.hd_text;
             ms.interp = view.interp;
@@ -1020,6 +1039,7 @@ private:
             ms.smooth_cuts = view.smooth_cuts;
             ms.cinema_bars = view.cinema_bars;
             ms.cinema_dof = view.cinema_dof;
+            ms.subtitles = view.subtitles;
             ms.unpaced = st::pad::unpaced.load();
             ms.language = view.language;
             ms.europe = s_.europe;
@@ -1604,6 +1624,8 @@ int run_launcher(const fs::path& base, const fs::path& data_dir, fs::path& rom_p
             {"Resolution", {"2x", "4x", "6x", "8x"}, res, {s.gpu, s.gpu, s.gpu, s.gpu}},
             {"3D textures", {"Pixels", "Smooth", "Sharp", "xBR"}, gl ? s.textures : 0, {true, gl, gl, gl}},
             {"Widescreen", {"4:3", "16:10", "16:9", "21:9"}, wide, {true, s.gpu, s.gpu, s.gpu}},
+            // 3D at 60 fps by blending the game's 30 fps 3D (a test: off until tried; one frame more latency).
+            {"Smooth 3D (GPU)", {"Off", "60 fps", "Free"}, s.gpu ? s.interp : 0, {true, s.gpu, s.gpu}},
             {"Fullscreen", {"Off", "On"}, s.fullscreen ? 1 : 0, {true, true}},
             {"HD text", {"Off", "On"}, s.hd_text ? 1 : 0, {true, true}},
             // Developer option, for testing only (gameplay bugs may happen; not saved): no 60 fps limit, no sound.
@@ -1648,9 +1670,10 @@ int run_launcher(const fs::path& base, const fs::path& data_dir, fs::path& rom_p
                         s.wide = c != 0;
                         if (c) s.wide_mode = kWideModes[c];
                         break;
-                    case 5: s.fullscreen = c == 1; break;
-                    case 6: s.hd_text = c == 1; break;
-                    case 7: st::pad::unpaced = c == 1; break;  // (not saved: the next start is paced)
+                    case 5: s.interp = c; break;
+                    case 6: s.fullscreen = c == 1; break;
+                    case 7: s.hd_text = c == 1; break;
+                    case 8: st::pad::unpaced = c == 1; break;  // (not saved: the next start is paced)
                     default: break;
                 }
                 save_settings(settings_path, s);
@@ -1669,7 +1692,7 @@ int main(int argc, char** argv) {
     fs::path rom_path, save_path, data_dir, script_path, module_path = st::default_module_path();
     uint64_t exit_after = 0;
     bool fullscreen_arg = false, unpaced = false, read_only_save = false, continue_arg = false, wide_arg = false, wide21_arg = false, wide1610_arg = false;
-    bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, interp_free_arg = false, no_vsync_arg = false, no_smooth_cuts_arg = false, gx_probe_arg = false, setup_arg = false, no_launcher_arg = false;
+    bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, interp_free_arg = false, no_vsync_arg = false, no_smooth_cuts_arg = false, gx_probe_arg = false, gx_check_arg = false, interpolate_arg = false, setup_arg = false, no_launcher_arg = false;
     uint64_t gx_dump_arg = 0;
     std::string cinema_arg;
     int display_fps_arg = -1;
@@ -1693,6 +1716,9 @@ int main(int argc, char** argv) {
         else if (a == "--wide21") wide_arg = wide21_arg = true;
         else if (a == "--wide1610") wide_arg = wide1610_arg = true;
         else if (a == "--fps-probe") fps_probe_arg = true;
+        else if (a == "--interpolate") interpolate_arg = true;
+        else if (a == "--gx-check") gx_check_arg = true;
+        else if (a == "--gx-dump-at-frame" && has) gx_dump_arg = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--textures" && has) textures_arg = argv[++i];
         else if (a == "--fixes" && has) fixes_arg = std::atoi(argv[++i]);
         else if (a == "--hd-text") hd_text_arg = true;
@@ -1838,6 +1864,7 @@ int main(int argc, char** argv) {
             settings.cinema_bars = std::clamp(bars, 0, 2), settings.cinema_dof = std::clamp(dof, 0, 2);
     }
     if (display_fps_arg >= 0) settings.display_fps = std::min(display_fps_arg, 240);
+    if (interpolate_arg && settings.interp == 0) settings.interp = 1;
     if (language_arg >= kLangAuto) settings.language = language_arg;
     if (renderer_arg == "gpu" || renderer_arg == "compute") settings.gpu = settings.compute = true;
     else if (renderer_arg == "opengl") settings.gpu = true, settings.compute = false;
@@ -1848,7 +1875,7 @@ int main(int argc, char** argv) {
 #endif
     st::pad::fps = settings.fps;
     st::pad::fps_corner = settings.fps_corner;
-    st::set_hd_text_enabled(settings.hd_text);
+    st::set_hd_text_enabled(settings.hd_text || settings.subtitles);
 
     // ---- window: the largest whole multiple of the DS screen that fits the desktop with room to spare ----
     SDL_Rect usable{0, 0, 1280, 720};
@@ -1893,6 +1920,9 @@ int main(int argc, char** argv) {
     args.options.fps_probe = fps_probe_arg;
     args.options.gx_dump_at_frame = gx_dump_arg;
     args.options.gx_probe = gx_probe_arg;
+    args.options.gx_probe = gx_probe_arg;
+    args.options.gx_check = gx_check_arg;
+    args.options.gx_dump_at_frame = gx_dump_arg;
     args.options.video = video_for(settings);
     st::set_wide_extra(args.options.video.wide_extra);
     std::fprintf(stderr, "save: %s (%zu bytes), language: %s\n", save_path.string().c_str(), args.options.save_data.size(),
@@ -1994,14 +2024,10 @@ int main(int argc, char** argv) {
         ms.wide_mode = settings.wide_mode;
         ms.textures = settings.textures;
         ms.fixes = settings.fixes;
+        ms.interp = settings.interp;
         ms.compute = settings.compute;
         ms.hd_text = settings.hd_text;
-        ms.interp = settings.interp;
-        ms.display_fps = settings.display_fps;
-        ms.vsync = settings.vsync;
-        ms.smooth_cuts = settings.smooth_cuts;
-        ms.cinema_bars = settings.cinema_bars;
-        ms.cinema_dof = settings.cinema_dof;
+        ms.subtitles = settings.subtitles;
         ms.unpaced = st::pad::unpaced.load();
         ms.language = settings.language;
         ms.europe = is_europe;
@@ -2031,9 +2057,10 @@ int main(int argc, char** argv) {
         settings.compute = ms.compute;
         settings.language = ms.language;
         st::pad::unpaced = ms.unpaced;  // (not saved: every start is paced again)
-        if (ms.hd_text != settings.hd_text) {
+        if (ms.hd_text != settings.hd_text || ms.subtitles != settings.subtitles) {
             settings.hd_text = ms.hd_text;
-            st::set_hd_text_enabled(settings.hd_text);
+            settings.subtitles = ms.subtitles;
+            st::set_hd_text_enabled(settings.hd_text || settings.subtitles);
         }
         if (ms.fullscreen != settings.fullscreen) set_fullscreen(ms.fullscreen);
         st::pad::fps = settings.fps;
@@ -2277,7 +2304,12 @@ int main(int argc, char** argv) {
         if (const int want = st::pad::smooth.exchange(-1); want >= 0) settings.smooth = want != 0, changed = true;
         if (const int want = st::pad::hd_text.exchange(-1); want >= 0) {
             settings.hd_text = want != 0;
-            st::set_hd_text_enabled(settings.hd_text);
+            st::set_hd_text_enabled(settings.hd_text || settings.subtitles);
+            changed = true;
+        }
+        if (const int want = st::pad::subtitles.exchange(-1); want >= 0) {
+            settings.subtitles = want != 0;
+            st::set_hd_text_enabled(settings.hd_text || settings.subtitles);
             changed = true;
         }
         if (const int want = st::pad::stretch.exchange(-1); want >= 0) settings.stretch = want != 0, changed = true;
@@ -2292,6 +2324,8 @@ int main(int argc, char** argv) {
             settings.textures = want, changed = video = true;
         if (const int want = st::pad::fixes.exchange(-1); want >= 0 && want <= 3 && want != settings.fixes)
             settings.fixes = want, changed = video = true;
+        if (const int want = st::pad::interpolate.exchange(-1); want >= 0 && (want != 0) != (settings.interp > 0))
+            settings.interp = want != 0 ? 1 : 0, changed = video = true;  // (the phone's switch: off / 60 fps)
         if (const int want = st::pad::compute.exchange(-1); want >= 0 && (want != 0) != settings.compute)
             settings.compute = want != 0, changed = video = true;
         st::pad::compute_failed = shared.compute_failed.load();
